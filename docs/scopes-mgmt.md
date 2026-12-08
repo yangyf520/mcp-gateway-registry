@@ -257,6 +257,9 @@ UI permissions control what actions users can perform in the web interface and R
 | `create_<type>_entity` | Create records of a custom entity type | Record paths or `"all"` |
 | `modify_<type>_entity` | Edit records of a custom entity type | Record paths or `"all"` |
 | `delete_<type>_entity` | Delete records of a custom entity type | Record paths or `"all"` |
+| `view_all` | Read-only admin: see every server, virtual server, agent, skill and custom record, including private and group-restricted ones | `"all"` only; any other value grants nothing |
+
+`view_all` widens what a user can see on read paths and nothing else. It never makes a user an admin, grants no write, rating or health check, opens no Settings page, grants no gateway tool access, and leaves backend URLs and credentials redacted. Only an admin can create a group that holds it. See [How do I create a read-only admin?](faq/read-only-viewer-group.md#read-only-admin).
 
 ### How each operation is authorized
 
@@ -426,12 +429,14 @@ Validation errors (for example, an unknown `ui_permissions` key or a
 `server_access` entry missing its `server` name) are rejected with a
 field-level message surfaced in the UI, rather than being silently dropped.
 
-**Limitation:** scopes whose `server_access` contains a wildcard server
-(`"*"` or `"all"`) cannot be created from the UI or the API — the scope
-service unconditionally refuses them and the API returns an actionable
-`400`. Grant broad UI visibility through `ui_permissions` (`"all"`) instead;
-invocation-level wildcard scopes must be seeded through database
-initialization (see [Bootstrap Admin Scope](#bootstrap-admin-scope)).
+**Limitation:** a `server_access` rule with a wildcard server (`"*"` or
+`"all"`) cannot be added from the UI or the API. The scope service refuses
+it and the API returns an actionable `400`. A scope that already holds one,
+such as the [Bootstrap Admin Scope](#bootstrap-admin-scope), can still be
+edited, as long as each wildcard rule is kept unchanged: same server, same
+methods, same tools. Grant broad UI visibility through `ui_permissions`
+(`"all"`) instead; invocation-level wildcard scopes must be seeded through
+database initialization.
 
 ### Using the CLI
 

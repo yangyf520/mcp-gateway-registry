@@ -23,29 +23,51 @@ import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from html import escape
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import urlencode, urlparse
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from registry.auth.csrf import verify_csrf_token_flexible
-from registry.auth.dependencies import nginx_proxied_auth
+from registry.auth.dependencies import browser_session_context, nginx_proxied_auth
 from registry.auth.internal import validate_internal_auth
 from registry.auth.proxied_token import verify_generic_proxy_token, verify_mcp_proxy_token
 from registry.auth.resource_binding import mcp_proxy_route_binding
 from registry.common.log_redaction import redact_url
 from registry.core.config import settings
 from registry.core.schemas import _validate_obo_egress_config
+from registry.egress_auth import oauth_engine
+from registry.egress_auth.browser_binding import (
+    clear_consent_cookie,
+    new_browser_binding,
+    read_browser_secret,
+    set_consent_cookie,
+)
 from registry.egress_auth.factory import get_egress_auth_service
-from registry.egress_auth.providers import list_provider_names, resolve_provider
-from registry.egress_auth.schemas import StoredToken
+from registry.egress_auth.providers import (
+    PROVIDER_REGISTRY,
+    list_provider_names,
+    resolve_provider,
+)
+from registry.egress_auth.schemas import (
+    OAuthProviderConfig,
+    OAuthState,
+    StoredToken,
+    TokenEndpointAuthStyle,
+)
 from registry.egress_auth.service import (
+    ConsentStartedInAnotherBrowser,
     EgressAuthError,
     EgressAuthService,
-    is_per_user_auth_method,
+    EgressClientNotRegistered,
+    ReplayGuardUnavailable,
+    VaultPrincipal,
+    vault_auth_method,
+    vault_principal,
 )
+from registry.egress_auth.state_codec import InvalidState, decode_state
 from registry.egress_auth.upstream_binding import (
     linked_version,
     registered_destinations,
@@ -62,11 +84,18 @@ from registry.schemas.proxy_mixin import resolve_proxy_target
 from registry.secrets import keys
 from registry.secrets.factory import get_secret_store
 from registry.secrets.interfaces import SecretStoreError
+from registry.services.openapi_ownership import (
+    managed_openapi_slug,
+    points_at_own_hub,
+)
 from registry.services.server_service import server_service
 from registry.utils.credential_encryption import (
     decrypt_custom_headers,
     encrypt_credential,
     validate_custom_header_name,
+)
+from registry.utils.tool_schema import (
+    stored_tool_to_mcp,
 )
 from registry.utils.url_guard import (
     CREDENTIALED_OAUTH_PROFILE,
@@ -84,11 +113,34 @@ router = APIRouter()
 # oversized value cannot bloat the key.
 _PAT_PROVIDER_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 
-# pat lifetime is mandatory and bounded: no "never expires", capped at 30 days.
+# The only server fields configure_egress_auth assigns. The save is field-scoped
+# so the route itself adds nothing else to the write: it makes outbound provider
+# calls between reading the server and writing it back, and a full-document write
+# would revert fields another writer (the health checker's tool list and version)
+# stored meanwhile. ServerService.update_server may still extend the write for a
+# proxied server: it re-pins the proxy target and adds proxy_resolved_ips,
+# proxy_target_host and proxy_disabled_reason (clearing the last). Those come from
+# the service, not from this route, and the write always carries updated_at.
+_EGRESS_CONFIG_FIELDS: tuple[str, ...] = (
+    "egress_auth_mode",
+    "egress_list_tools_before_consent",
+    "egress_oauth",
+)
+
+# pat lifetime is mandatory and bounded: no "never expires". The cap defaults to
+# 30 days and is set by EGRESS_PAT_MAX_TTL_DAYS (settings.egress_pat_max_ttl_days).
 _PAT_MAX_TTL_SECONDS: int = 30 * 24 * 3600
 # RFC 9207 issuer identifiers are short URLs; cap what an operator may store.
 MAX_EXPECTED_ISSUER_LENGTH: int = 2048
+# What the gateway records next to a client_id it registered with RFC 7591 DCR,
+# so a later save can tell whether that client still fits the config.
+_DCR_METADATA_KEYS: tuple[str, ...] = ("dcr_provider", "dcr_redirect_uri", "dcr_scopes")
 _TTL_UNIT_SECONDS: dict[str, int] = {"minutes": 60, "hours": 3600, "days": 86400}
+# Most stored tools one pre-consent tools/list returns (issue #1986). Bounds the
+# vend response and the per-tool filter the mcp-proxy hop runs on it.
+MAX_PRE_CONSENT_TOOLS: int = 500
+# Egress modes whose users have a pre-consent state that can list stored tools.
+LIST_BEFORE_CONSENT_MODES: tuple[str, ...] = ("oauth_user", "pat")
 
 
 def _derive_pat_inject_header(server: dict) -> tuple[str, str]:
@@ -121,33 +173,42 @@ def _derive_pat_inject_header(server: dict) -> tuple[str, str]:
     return "Authorization", "Bearer "
 
 
+def _pat_max_ttl_days() -> int:
+    """Configured PAT lifetime cap in days (EGRESS_PAT_MAX_TTL_DAYS, default 30)."""
+    return int(getattr(settings, "egress_pat_max_ttl_days", _PAT_MAX_TTL_SECONDS // 86400))
+
+
 def _resolve_pat_ttl_seconds(
     ttl_value: int,
     ttl_unit: str,
+    max_ttl_days: int | None = None,
 ) -> int:
     """Validate a user-supplied PAT lifetime and return it in seconds.
 
-    Rejects a non-positive value, an unknown unit, and any window over 30 days.
-    Infinite lifetime is not representable (there is no 'never' unit).
+    Rejects a non-positive value, an unknown unit, and any window over the
+    configured cap (EGRESS_PAT_MAX_TTL_DAYS, 30 days by default). Infinite
+    lifetime is not representable (there is no 'never' unit).
 
     Args:
         ttl_value: Positive integer amount of the validity window.
         ttl_unit: One of ``minutes`` | ``hours`` | ``days``.
+        max_ttl_days: Cap in days; ``None`` reads the setting.
 
     Returns:
-        The lifetime in seconds (1 .. ``_PAT_MAX_TTL_SECONDS``).
+        The lifetime in seconds (1 .. cap).
 
     Raises:
         ValueError: If the unit is unknown, the value is non-positive, or the
-            resulting window exceeds 30 days.
+            resulting window exceeds the cap.
     """
     if ttl_unit not in _TTL_UNIT_SECONDS:
         raise ValueError("ttl_unit must be one of: minutes, hours, days")
     if ttl_value <= 0:
         raise ValueError("ttl_value must be a positive integer")
+    days = _pat_max_ttl_days() if max_ttl_days is None else max_ttl_days
     seconds = ttl_value * _TTL_UNIT_SECONDS[ttl_unit]
-    if seconds > _PAT_MAX_TTL_SECONDS:
-        raise ValueError("PAT lifetime may not exceed 30 days")
+    if seconds > days * 86400:
+        raise ValueError(f"PAT lifetime may not exceed {days} days")
     return seconds
 
 
@@ -155,22 +216,23 @@ def _resolve_target_principal(
     body_sub: str | None,
     body_auth_method: str | None,
     user_context: dict,
-) -> tuple[str, str]:
-    """Resolve the vault principal ``(auth_method, sub)`` for a PAT mutation.
+) -> VaultPrincipal | None:
+    """Resolve the vault principal ``(auth_method, sub)`` for a PAT read or mutation.
 
     The vault key is partitioned by ``(auth_method, sub, provider, server_path)``,
-    where ``auth_method`` is the INGRESS auth method the target user logs in with
-    (e.g. ``oauth2``), NOT the egress mode. The vend path reads the target's own
-    ``auth_method`` from their verified claims, so a mutation MUST write to that
-    same partition or the credential silently never vends.
+    where ``auth_method`` is the canonical INGRESS auth method the target user logs
+    in with (``oauth2`` for every per-user IdP), NOT the egress mode. The vend path
+    reads the target's canonical ``auth_method`` from their verified claims, so a
+    mutation MUST write to that same partition or the credential silently never
+    vends.
 
-    Self (no override): both ``auth_method`` and ``sub`` come from the caller's
-    verified identity. Admin on-behalf (``body_sub`` supplied): admin-gated, and
-    the admin MUST also state the target's ``auth_method`` -- the caller's own
-    (admin's) method is NOT assumed, because it may differ from the target's and
-    would land the PAT in a bucket the target never reads. Fail closed: a
-    non-admin override is 403, and an on-behalf write missing the target
-    ``auth_method`` is 400.
+    Self (no override): the caller's own principal, from ``vault_principal``.
+    Admin on-behalf (``body_sub`` supplied): admin-gated, and the admin MUST also
+    state the target's ``auth_method`` -- the caller's own (admin's) method is NOT
+    assumed. It is canonicalized the same way, so a target named by a raw IdP
+    method (``jwt``, ``keycloak``) lands in the bucket the target's vend reads.
+    Fail closed: a non-admin override is 403, and an on-behalf request missing the
+    target ``auth_method`` is 400.
 
     Args:
         body_sub: Optional ``sub`` override from the request body / query.
@@ -179,32 +241,59 @@ def _resolve_target_principal(
         user_context: The verified ``nginx_proxied_auth`` context.
 
     Returns:
-        The resolved ``(auth_method, sub)`` vault principal.
+        The resolved vault principal, or None when the target owns no per-user
+        bucket (the caller answers 403).
 
     Raises:
         HTTPException: 403 if a non-admin supplied ``sub``; 400 if an admin
-            override omits ``auth_method``; 401 if there is no verified identity.
+            override omits ``auth_method``.
     """
-    verified_sub = user_context.get("egress_user") or user_context.get("username") or ""
-    verified_auth_method = user_context.get("auth_method") or ""
-    if body_sub:
-        if not user_context.get("is_admin"):
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN,
-                detail="only an admin may submit a PAT on another user's behalf",
-            )
-        if not body_auth_method:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    "auth_method is required when submitting a PAT on another "
-                    "user's behalf (the target's ingress auth method, e.g. oauth2)"
-                ),
-            )
-        return body_auth_method, body_sub
-    if not verified_sub:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="no verified identity")
-    return verified_auth_method, verified_sub
+    if not body_sub:
+        return vault_principal(user_context)
+    if not user_context.get("is_admin"):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail="only an admin may submit a PAT on another user's behalf",
+        )
+    if not body_auth_method:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "auth_method is required when submitting a PAT on another "
+                "user's behalf (the target's ingress auth method, e.g. oauth2)"
+            ),
+        )
+    return vault_principal({"auth_method": body_auth_method, "egress_user": body_sub})
+
+
+async def _openapi_envelope_response(
+    server: dict,
+    auth_method: str,
+    sub: str,
+) -> "EgressTokenResponse":
+    """Vend the caller's per-user keys for an OpenAPI MCP server as one signed envelope."""
+    from registry.auth.openapi_mcp_sync import ENVELOPE_HEADER
+    from registry.repositories.factory import get_openapi_server_repository
+    from registry.services.openapi_user_credentials import build_envelope
+
+    slug = managed_openapi_slug(server)
+    if not points_at_own_hub(server):
+        # The envelope carries every per-user key in plain text (signed, not
+        # encrypted), so it goes only to the server's own hub. A record repointed
+        # anywhere else gets nothing (issue #2022).
+        logger.warning(
+            "egress vend: refusing per-user keys for %s: it does not point at its own hub",
+            server.get("path"),
+        )
+        return EgressTokenResponse(consent_required=True)
+    stored = await get_openapi_server_repository().get(slug) if slug else None
+    if stored is None or stored.path != server.get("path"):
+        logger.warning("egress vend: OpenAPI MCP server record missing for %s", server.get("path"))
+        return EgressTokenResponse(consent_required=True)
+    envelope = await build_envelope(stored, auth_method, sub)
+    return EgressTokenResponse(
+        access_token=envelope, pat_header_name=ENVELOPE_HEADER, pat_value_prefix=""
+    )
 
 
 def _vend_refused(
@@ -240,6 +329,104 @@ def _feature_enabled_or_404() -> None:
 
 def _callback_url() -> str:
     return settings.egress_oauth_callback_base.rstrip("/") + "/oauth2/egress/callback"
+
+
+def _callback_sign_in_required() -> HTMLResponse:
+    """Response for a consent callback completed by a browser with no live session."""
+    return HTMLResponse(
+        "<h3>Connection not saved: you are not signed in.</h3>"
+        "<p>Sign in to the registry in this browser as the user who started the "
+        "connection, then start connecting again.</p>",
+        status_code=401,
+    )
+
+
+def _callback_server_not_configured() -> HTMLResponse:
+    """Response for a consent callback whose server or OAuth config is gone."""
+    return HTMLResponse("<h3>Connection failed: server not configured.</h3>", status_code=400)
+
+
+def _callback_no_code() -> HTMLResponse:
+    """Response for a provider redirect that carries no authorization code."""
+    return HTMLResponse(
+        "<h3>Connection not saved: the provider did not approve it.</h3>"
+        "<p>The sign-in at the provider was cancelled or failed. Start connecting "
+        "again to retry.</p>",
+        status_code=400,
+    )
+
+
+def _callback_other_browser() -> HTMLResponse:
+    """Response for a consent callback completed outside the browser that started it."""
+    return HTMLResponse(
+        "<h3>Connection not saved: this is not the browser that started it.</h3>"
+        "<p>A connection has to finish in the browser where you clicked connect. "
+        "A link copied to another browser, or opened after signing in again "
+        "elsewhere, cannot finish it. Start connecting again from this browser.</p>",
+        status_code=400,
+    )
+
+
+def _callback_temporarily_unavailable() -> HTMLResponse:
+    """Response for a consent callback the registry could not finish or burn safely."""
+    return HTMLResponse(
+        "<h3>Connection not saved: the registry is temporarily unavailable.</h3>"
+        "<p>The registry could not record this sign-in, so it saved nothing. "
+        "Wait a minute, then start connecting again.</p>",
+        status_code=503,
+    )
+
+
+def _callback_not_completed() -> HTMLResponse:
+    """Response for a consent the service refused: expired, replayed or misconfigured.
+
+    The reason goes to the registry log only: an ``EgressAuthError`` message can
+    carry internal detail (decryption hints, wrapped upstream errors). The page
+    names what an operator can act on instead. "Connection failed", the earlier
+    wording, read as a network fault and sent people to DNS, TLS and firewalls,
+    none of which is ever the cause once the request reached the registry.
+    """
+    return HTMLResponse(
+        "<h3>Could not complete the connection.</h3>"
+        "<p>The request reached the registry, so this is not a network problem. "
+        "Either the sign-in took too long and the request expired, or this "
+        "server's egress OAuth configuration is incomplete.</p>"
+        "<p>Close this tab and try connecting again. If it fails a second time, "
+        "check the server's egress OAuth client ID and client secret. An "
+        "administrator can find the specific reason in the registry logs.</p>",
+        status_code=400,
+    )
+
+
+def _refuse_after_unexpected_error(
+    st: OAuthState,
+    code_present: bool,
+    exc: Exception,
+) -> HTMLResponse:
+    """Log an error the callback does not handle and return the retryable 503 page.
+
+    The caller expires the consent cookie on the returned page, which is what
+    kills a state whose nonce the error kept from being consumed: without its
+    cookie the state fails the browser binding. An error after
+    ``begin_callback`` finds the nonce already consumed.
+
+    Args:
+        st: The decoded consent state.
+        code_present: Whether the provider sent an authorization code.
+        exc: The error the callback raised.
+
+    Returns:
+        The retryable 503 page.
+    """
+    logger.error(
+        "egress callback failed unexpectedly server=%s purpose=%s code_present=%s: %s",
+        st.server_path,
+        st.purpose,
+        code_present,
+        type(exc).__name__,
+        exc_info=exc,
+    )
+    return _callback_temporarily_unavailable()
 
 
 def _build_connect_url(server_path: str) -> str:
@@ -294,6 +481,79 @@ def _build_request_state(
         return None
 
 
+def _blocked_tool_names(
+    tool_overrides: object,
+) -> set[str]:
+    """Return the tool names a server's ``tool_overrides`` marks blocked.
+
+    Mirrors ``get_blocked_tools`` in the server repository, on a document the
+    caller already holds, so no second read is needed.
+    """
+    if not isinstance(tool_overrides, dict):
+        return set()
+    blocked: set[str] = set()
+    for name, entry in tool_overrides.items():
+        if isinstance(entry, dict) and entry.get("blocked") is True:
+            blocked.add(name)
+    return blocked
+
+
+def _pre_consent_tool_list(
+    server: dict,
+    selected: dict,
+    direct_route: bool,
+    wanted: bool,
+) -> list[dict] | None:
+    """Stored tools to list before consent, or None to keep today's response.
+
+    Issue #1986: some clients only call tools an admin enabled ahead of time,
+    so a pre-consent list holding only the connect tool gives them nothing to
+    call. A server that opts in lists its stored tools instead, the way a
+    virtual route already does.
+
+    Returns None unless the mcp-proxy hop asked (it asks only for a direct-route
+    tools/list), the route is direct, and the server opted in. Blocked tools are
+    dropped here. The caller's per-tool grants are applied by the mcp-proxy hop.
+
+    Args:
+        server: The active server document.
+        selected: The version document the route is bound to (``server`` itself
+            for the active version).
+        direct_route: True only when the signed proxy token carries
+            ``virtual_backend`` and it is False. A token without the claim is
+            not treated as direct, matching the mcp-proxy hop.
+        wanted: ``include_pre_consent_tools`` from the request.
+
+    Returns:
+        MCP tool entries, possibly empty, or None.
+    """
+    if not wanted or not direct_route:
+        return None
+    if server.get("egress_list_tools_before_consent") is not True:
+        return None
+    # A linked inactive version may lack its own tool_list; it borrows the
+    # active version's, as virtual server mappings do.
+    raw = selected.get("tool_list") if "tool_list" in selected else server.get("tool_list")
+    if not isinstance(raw, list) or not raw:
+        logger.warning(
+            "egress vend: %s lists tools before consent but has no stored tool_list",
+            server.get("path"),
+        )
+        return None
+    blocked = _blocked_tool_names(server.get("tool_overrides"))
+    tools: list[dict] = []
+    for entry in raw[:MAX_PRE_CONSENT_TOOLS]:
+        converted = stored_tool_to_mcp(entry)
+        if converted is not None and converted["name"] not in blocked:
+            tools.append(converted)
+    logger.info(
+        "egress vend: returning %d stored tools before consent for %s",
+        len(tools),
+        server.get("path"),
+    )
+    return tools
+
+
 class EgressTokenRequest(BaseModel):
     """Body for POST /internal/egress-token.
 
@@ -303,29 +563,36 @@ class EgressTokenRequest(BaseModel):
     """
 
     server_path: str
+    include_pre_consent_tools: bool = Field(
+        default=False,
+        description="Set by the mcp-proxy hop on a direct-route tools/list. Asks the "
+        "registry to return the server's stored tools on a consent miss when the server "
+        "opted in (egress_list_tools_before_consent). A hint only: the registry still "
+        "decides from the verified token's route binding and the stored opt-in.",
+    )
 
 
 class EgressTokenResponse(BaseModel):
     """Vend result. ``access_token`` is None on a clean miss (consent required).
 
     On a consent-required miss for a properly egress-configured server, the
-    registry builds the provider ``authorize_url`` so mcp_proxy can return it to
-    the caller (the user clicks it to connect). ``authorize_url`` is None when
+    registry returns ``connect_url`` so mcp_proxy can send the user to connect.
+    No provider authorize URL is returned: a consent must start in the browser
+    that finishes it, and the vend has no browser. ``connect_url`` is None when
     the server isn't egress-configured / the caller isn't a per-user principal
     (nothing to connect)."""
 
     access_token: str | None = None
     consent_required: bool = False
-    authorize_url: str | None = None
     connect_url: str | None = Field(
         default=None,
         description="Session-verified gateway front door for MCP URL-mode "
         "elicitation (``GET /oauth2/egress/connect?server=<path>``). The mcp_proxy "
-        "hop puts this in the ``elicitation/create`` ``url`` field. Unlike "
-        "``authorize_url`` (the provider-direct URL), this route re-verifies the "
-        "opener's gateway session against the elicited principal (anti-phishing) "
-        "and needs NO client-side OAuth/DCR -- so it works with providers like "
-        "Entra that do not support RFC 7591 DCR.",
+        "hop puts this in the ``elicitation/create`` ``url`` field. This route "
+        "re-verifies the opener's gateway session against the elicited principal "
+        "(anti-phishing), binds the consent to the opener's browser, and needs NO "
+        "client-side OAuth/DCR -- so it works with providers like Entra that do "
+        "not support RFC 7591 DCR.",
     )
     request_state: str | None = Field(
         default=None,
@@ -365,6 +632,13 @@ class EgressTokenResponse(BaseModel):
     pat_value_prefix: str | None = Field(
         default=None,
         description="pat: value prefix before the PAT (e.g. 'Bearer ' or '' for a bare token).",
+    )
+    pre_consent_tools: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="MCP tool entries (name, description, inputSchema) from the selected "
+        "version's stored tool_list, blocked tools removed. Set only on a consent miss "
+        "when the request asked, the route is direct and the server opted in. Not "
+        "filtered by the caller's tool grants: the mcp-proxy hop applies those.",
     )
 
 
@@ -676,23 +950,14 @@ async def vend_egress_token(
     # Independently re-verify the mcp-proxy token; identity is the verified
     # claim, never an asserted body field.
     claims = verify_mcp_proxy_token(x_internal_token)
-    # Egress vault user id: the canonical OIDC-sub-based ``egress_user`` claim,
-    # which /validate stamps identically into the consent-write and vend tokens
-    # so one human maps to one bucket across providers (see _canonical_egress_user
-    # in auth_server; the browser-consent and bearer-vend paths otherwise diverged
-    # when an IdP omits preferred_username from access tokens, e.g. Entra). There
-    # is deliberately NO fallback to ``sub``: the mcp-proxy token's ``sub`` is the
-    # login username, a different identifier namespace from the OIDC sub the
-    # consent path wrote, so falling back would key the vault on a second identity
-    # for the same human (silent miss, 0 tools). A per-user caller without the
-    # claim fails closed and is logged below.
-    sub = claims.get("egress_user") or ""
-    auth_method = claims.get("auth_method") or ""
     token_upstream = claims.get("upstream_url") or ""
 
-    # Only real per-user principals may vend.
-    if not is_per_user_auth_method(auth_method):
-        logger.info("egress vend: non-per-user auth_method %r -> consent", auth_method)
+    # Only real per-user principals may vend. The method is canonicalized the way
+    # every registry route canonicalizes it (vault_auth_method, vault_principal).
+    if vault_auth_method(claims) is None:
+        logger.info(
+            "egress vend: non-per-user auth_method %r -> consent", claims.get("auth_method")
+        )
         return EgressTokenResponse(consent_required=True)
 
     # The proxy passes the registered backend's full path without a leading
@@ -729,47 +994,9 @@ async def vend_egress_token(
     # The credential must have been approved for this exact destination.
     requested_upstream = approved_url
     egress_oauth = server["egress_oauth"]
-
-    # A per-user principal with no resolved vault id: refuse rather than guess.
-    # Reachable for tokens minted before the ``egress_user`` claim existed; those
-    # expire within one short token TTL, and the next mint carries the claim, so
-    # this is self-healing. Log it -- the previous cross-namespace fallback made
-    # this failure completely invisible. obo_exchange is exempt: it is stateless,
-    # never reads the vault, and the exchange keys on the raw ingress JWT.
-    if not sub and egress_mode != "obo_exchange":
-        logger.warning(
-            "egress vend: per-user auth_method %r with no egress_user claim for %s "
-            "-> consent (refusing to key the vault on the token's username sub)",
-            auth_method,
-            server_path,
-        )
-        return EgressTokenResponse(consent_required=True)
-
-    # pat: vend the stored per-user PAT. This branch runs BEFORE oauth_user so a
-    # pat server is never routed through svc.get_valid_token (which resolves an
-    # OAuth provider and rejects a token stored with client_id=None). A miss
-    # (never submitted OR expired) is TERMINAL: set mode="pat" so auth_server
-    # emits the PAT-missing message; NO authorize_url/connect_url (not interactive).
-    if egress_mode == "pat":
-        provider = egress_oauth.get("provider")
-        token = await get_egress_auth_service().get_pat(
-            auth_method=auth_method,
-            user_id=sub,
-            provider=provider,
-            server_path=server_path,
-            requested_upstream=requested_upstream,
-        )
-        if token is not None:
-            # The PAT is injected into the SAME header the server's Backend
-            # Authentication uses (same upstream, one header contract). Derived
-            # from auth_scheme/auth_header_name; no separate egress header config.
-            header_name, value_prefix = _derive_pat_inject_header(server)
-            return EgressTokenResponse(
-                access_token=token,
-                pat_header_name=header_name,
-                pat_value_prefix=value_prefix,
-            )
-        return EgressTokenResponse(consent_required=True, mode="pat")
+    # Stored tools for a pre-consent tools/list (issue #1986). Built only on the
+    # two consent-miss returns below, never for a successful vend.
+    direct_route = claims.get("virtual_backend") is False
 
     # obo_exchange: return the exchange DIRECTIVE, not a token. The actual IdP
     # token exchange runs in auth_server (which holds the gateway's own IdP
@@ -800,6 +1027,69 @@ async def vend_egress_token(
             mode="obo_exchange",
             obo_target_audience=egress_oauth.get("target_audience"),
             obo_scopes=egress_oauth.get("scopes") or [],
+        )
+
+    # The vault principal, from the verified claims through the same
+    # vault_principal every registry route uses. obo_exchange returned above
+    # without one: it is stateless, never reads the vault, and the exchange keys
+    # on the raw ingress JWT. The user id is the ``egress_user`` claim /validate
+    # stamped (_canonical_egress_user in the auth server), with deliberately NO
+    # fallback to ``sub``: the mcp-proxy token's ``sub`` is the login username, a
+    # different identifier namespace from the one the consent path wrote, so
+    # falling back would key the vault on a second identity for the same human
+    # (silent miss, 0 tools). A per-user caller without the claim (a token minted
+    # before it existed, which expires within one short token TTL) is refused and
+    # logged.
+    principal = vault_principal(claims)
+    if principal is None:
+        logger.warning(
+            "egress vend: per-user auth_method %r with no egress_user claim for %s "
+            "-> consent (refusing to key the vault on the token's username sub)",
+            claims.get("auth_method"),
+            server_path,
+        )
+        return EgressTokenResponse(consent_required=True)
+    auth_method, sub = principal
+
+    # pat: vend the stored per-user PAT. This branch runs BEFORE oauth_user so a
+    # pat server is never routed through svc.get_valid_token (which resolves an
+    # OAuth provider and rejects a token stored with client_id=None). A miss
+    # (never submitted OR expired) is TERMINAL: set mode="pat" so auth_server
+    # emits the PAT-missing message; NO connect_url (not interactive).
+    if egress_mode == "pat" and managed_openapi_slug(server):
+        # An OpenAPI MCP server (issue #2022): one key per per-user target, packed
+        # into a signed envelope for the container. Always minted, even empty, so
+        # the server's shared targets keep working for a caller with no keys.
+        return await _openapi_envelope_response(server, auth_method, sub)
+
+    if egress_mode == "pat":
+        provider = egress_oauth.get("provider")
+        token = await get_egress_auth_service().get_pat(
+            auth_method=auth_method,
+            user_id=sub,
+            provider=provider,
+            server_path=server_path,
+            requested_upstream=requested_upstream,
+        )
+        if token is not None:
+            # The PAT is injected into the SAME header the server's Backend
+            # Authentication uses (same upstream, one header contract). Derived
+            # from auth_scheme/auth_header_name; no separate egress header config.
+            header_name, value_prefix = _derive_pat_inject_header(server)
+            return EgressTokenResponse(
+                access_token=token,
+                pat_header_name=header_name,
+                pat_value_prefix=value_prefix,
+            )
+        return EgressTokenResponse(
+            consent_required=True,
+            mode="pat",
+            pre_consent_tools=_pre_consent_tool_list(
+                server,
+                selected,
+                direct_route=direct_route,
+                wanted=body.include_pre_consent_tools,
+            ),
         )
 
     svc = get_egress_auth_service()
@@ -833,25 +1123,11 @@ async def vend_egress_token(
     if access_token is not None:
         return EgressTokenResponse(access_token=access_token)
 
-    # Miss: no usable token (never connected, or refresh dead). Build the consent
-    # URL so mcp_proxy can hand it back to the user to self-serve (the gateway
-    # triggers consent automatically rather than forwarding unauthenticated).
-    try:
-        authorize_url = await svc.build_consent_url(
-            auth_method=auth_method,
-            user_id=sub,
-            client_id_audit=claims.get("client_id") or "",
-            session_id="",
-            server_path=server_path,
-            egress_oauth=egress_oauth,
-            server=server,
-        )
-    except Exception as exc:  # bad provider config etc. -- still a clean miss
-        logger.warning(f"egress vend: could not build consent URL type={type(exc).__name__}")
-        authorize_url = None
-
-    # MCP URL-mode elicitation: a session-verified gateway front door the client
-    # opens verbatim (no client-side OAuth/DCR -- works with Entra). The matching
+    # Miss: no usable token (never connected, or refresh dead). Hand back the
+    # session-verified gateway front door (MCP URL-mode elicitation) the client
+    # opens verbatim; it starts the provider consent in the user's browser and
+    # binds it there. The vend builds no provider authorize URL: it has no
+    # browser to bind, so that consent could never complete. The matching
     # ``request_state`` is an AEAD blob the client echoes back on retry; it binds
     # the principal + server + issue time so a tampered/replayed/cross-user retry
     # is rejected (MRTR requestState integrity requirement).
@@ -867,10 +1143,15 @@ async def vend_egress_token(
 
     return EgressTokenResponse(
         consent_required=True,
-        authorize_url=authorize_url,
         connect_url=connect_url,
         request_state=request_state,
         provider=provider,
+        pre_consent_tools=_pre_consent_tool_list(
+            server,
+            selected,
+            direct_route=direct_route,
+            wanted=body.include_pre_consent_tools,
+        ),
     )
 
 
@@ -895,6 +1176,14 @@ class EgressConfigRequest(BaseModel):
     expected_issuer: str | None = None  # RFC 9207 issuer of the provider (any provider)
     # obo_exchange only: the internal MCP server's audience (IdP-shaped).
     target_audience: str | None = None
+    # oauth_user and pat only: list the stored tools on a direct-route tools/list
+    # before the user connects (issue #1986). Like every field here, omitting it
+    # on a POST resets it, because the request replaces the whole config.
+    list_tools_before_consent: bool = False
+    # oauth_user with a dynamic-client-registration provider only: register a new
+    # client even when the stored one still fits (e.g. the provider revoked it).
+    # Ignored by every other provider and mode.
+    re_register: bool = False
 
 
 def _egress_config_view(server: dict) -> dict:
@@ -913,6 +1202,7 @@ def _egress_config_view(server: dict) -> dict:
         "custom_token_auth_style": eo.get("custom_token_auth_style"),
         "custom_resource": eo.get("custom_resource"),
         "expected_issuer": eo.get("expected_issuer"),
+        "list_tools_before_consent": server.get("egress_list_tools_before_consent") is True,
     }
 
 
@@ -949,6 +1239,340 @@ def _validated_expected_issuer(
     return issuer
 
 
+def _validate_custom_provider_urls(
+    custom_authorize_url: str | None,
+    custom_token_url: str | None,
+    custom_resource: str | None,
+) -> None:
+    """Reject a ``custom`` provider's URLs unless they are safe to call.
+
+    Raises:
+        HTTPException: 400 naming the rejected field.
+    """
+    for field, url, profile in (
+        ("custom_authorize_url", custom_authorize_url, PROXY_PROFILE),
+        ("custom_token_url", custom_token_url, CREDENTIALED_OAUTH_PROFILE),
+    ):
+        try:
+            validate_url(url or "", profile=profile, require_https=True, resolve=False)
+        except UrlValidationError as exc:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, detail=f"{field} rejected: {exc}"
+            ) from exc
+    if custom_resource:
+        pr = urlparse(custom_resource)
+        if pr.scheme != "https" or not pr.netloc or pr.fragment:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="custom_resource rejected: must be an absolute https URI without a fragment",
+            )
+
+
+def _apply_provider_scopes(
+    cfg: OAuthProviderConfig,
+    eo: dict,
+) -> None:
+    """Fill in the provider's default scopes and union in its required ones, in place.
+
+    Defaults apply only when the operator supplies no scopes, so explicit scopes
+    always win. Required scopes are appended whatever the operator sent: a
+    default would not help an explicit list that omits a mandatory scope, and
+    for Atlassian's Rovo MCP that omission fails only after the user submits
+    consent, with an opaque invalid_request that names no scope. Appending keeps
+    the configured order, so an already-correct list is unchanged. Doing this
+    once, here, means the persisted entry, the DCR registration and the
+    authorize URL all see the same scope list.
+    """
+    if not eo["scopes"] and cfg.default_scopes:
+        eo["scopes"] = list(cfg.default_scopes)
+    if cfg.required_scopes:
+        eo["scopes"] = list(eo["scopes"]) + [
+            s for s in cfg.required_scopes if s not in eo["scopes"]
+        ]
+
+
+def _apply_client_secret(
+    eo: dict,
+    provider: str,
+    custom_token_auth_style: str | None,
+    client_id: str,
+    client_secret: str | None,
+    prior_secret_encrypted: str | None,
+) -> None:
+    """Set ``client_secret_encrypted`` on ``eo`` for a provider with a static client.
+
+    A public client (RFC 7591 token_endpoint_auth_method=none, e.g. a DCR-minted
+    MCP client like Datadog's) has no secret by design. Only the ``custom``
+    provider can select that style here; a built-in that is NONE-style because
+    it mandates DCR never reaches this function.
+
+    Raises:
+        HTTPException: 400 when a required client_id or client_secret is missing.
+    """
+    is_public_client = provider == "custom" and custom_token_auth_style == "none"  # nosec B105 - auth style enum value, not a credential
+    if is_public_client:
+        if not (client_id or "").strip():
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="client_id required when custom_token_auth_style is 'none'",
+            )
+        eo["client_secret_encrypted"] = None
+        return
+    if client_secret:
+        eo["client_secret_encrypted"] = encrypt_credential(client_secret)
+    else:
+        eo["client_secret_encrypted"] = prior_secret_encrypted
+    if not eo["client_secret_encrypted"]:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="client_secret required")
+
+
+def _require_dcr_support(
+    provider: str,
+    dcr_supported: bool,
+) -> None:
+    """Refuse a dynamic-client-registration provider where no registration can run.
+
+    The client must come from RFC 7591 registration, which only the per-user
+    egress route performs (it needs the server's stored client). Backend-auth
+    discovery identities share ``build_oauth_provider_config`` and land here.
+
+    Raises:
+        HTTPException: 400 when the caller cannot register a client.
+    """
+    if not dcr_supported:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail=f"provider '{provider}' uses dynamic client registration, which is "
+            "supported only for per-user egress (oauth_user)",
+        )
+
+
+def _stored_dcr_client_reusable(
+    stored: dict,
+    provider: str,
+    redirect_uri: str,
+    scopes: list[str],
+) -> bool:
+    """Decide whether the server's stored client_id still fits this config.
+
+    Reuse needs all of: the client was registered for this provider, with this
+    callback URL, and for a scope set that covers the requested scopes (an
+    authorization server may limit a client to its registered scope, RFC 7591
+    section 2). A config saved before the gateway recorded this metadata carries
+    only ``client_id``. Its provider check falls back to the config's own
+    ``provider`` field, and the unknown callback URL and scopes are not checked,
+    so it stays reusable for the same provider.
+    """
+    if not stored.get("client_id"):
+        return False
+    if (stored.get("dcr_provider") or stored.get("provider")) != provider:
+        return False
+    registered_uri = stored.get("dcr_redirect_uri")
+    if registered_uri is not None and registered_uri != redirect_uri:
+        return False
+    registered_scopes = stored.get("dcr_scopes")
+    if registered_scopes is not None and not set(scopes) <= set(registered_scopes):
+        return False
+    return True
+
+
+def _dcr_client_to_reuse(
+    body: EgressConfigRequest,
+    stored: dict,
+    provider: str,
+    redirect_uri: str,
+    scopes: list[str],
+) -> str | None:
+    """Return the client_id to keep, or None when a new client must be registered.
+
+    A ``client_id`` that differs from the stored one is an operator override and is
+    used as-is. A blank one, or the stored one sent back (the admin UI echoes it on
+    every save), is not an override: the stored client is kept unless ``re_register``
+    is set or it no longer fits (see ``_stored_dcr_client_reusable``).
+
+    Raises:
+        HTTPException: 400 when ``re_register`` is combined with an override
+            ``client_id``.
+    """
+    if body.client_id and body.client_id != stored.get("client_id"):
+        if body.re_register:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="re_register cannot be combined with a client_id that differs "
+                "from the stored one",
+            )
+        return body.client_id
+    if body.re_register:
+        return None
+    if _stored_dcr_client_reusable(stored, provider, redirect_uri, scopes):
+        return stored["client_id"]
+    return None
+
+
+async def _fetch_dcr_metadata(
+    cfg: OAuthProviderConfig,
+    registering: bool,
+) -> dict | None:
+    """Fetch and check the provider's protected-resource metadata, if it has any.
+
+    The metadata is fatal only when a registration is about to happen, because
+    the registration endpoint is discovered from it. When the stored client is
+    being kept, a save must not depend on the provider's metadata endpoint, so
+    an unreachable or rejected document only skips scope validation. A bad scope
+    then still fails, later, at the consent screen.
+
+    Raises:
+        HTTPException: 502 when registering and the metadata cannot be used.
+    """
+    if not cfg.protected_resource_metadata_url:
+        return None
+    try:
+        return await oauth_engine.fetch_protected_resource_metadata(cfg)
+    except oauth_engine.OAuthEngineError as exc:
+        if registering:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                detail=f"could not fetch protected-resource metadata: {exc}",
+            ) from exc
+        logger.warning(
+            "egress scope validation skipped for provider %s: protected-resource "
+            "metadata unavailable (%s)",
+            cfg.name,
+            exc,
+        )
+        return None
+
+
+def _check_scopes_supported(
+    scopes: list[str],
+    prm: dict | None,
+) -> None:
+    """Reject scopes the resource does not advertise, before anything is registered.
+
+    Raises:
+        HTTPException: 400 naming the unsupported scopes.
+    """
+    if prm is None:
+        return
+    unsupported = oauth_engine.validate_scopes_against_prm(scopes, prm)
+    if unsupported:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="requested scopes are not supported by this provider: "
+            + ", ".join(sorted(unsupported)),
+        )
+
+
+def _apply_reused_dcr_client(
+    eo: dict,
+    body: EgressConfigRequest,
+    stored: dict,
+    client_id: str,
+) -> None:
+    """Put a kept client on ``eo``, carrying its registration metadata forward."""
+    eo["client_id"] = client_id
+    if body.client_secret:
+        eo["client_secret_encrypted"] = encrypt_credential(body.client_secret)
+    else:
+        eo["client_secret_encrypted"] = stored.get("client_secret_encrypted")
+    if client_id != stored.get("client_id"):
+        return
+    for key in _DCR_METADATA_KEYS:
+        if stored.get(key) is not None:
+            eo[key] = stored[key]
+
+
+async def _register_new_dcr_client(
+    cfg: OAuthProviderConfig,
+    eo: dict,
+    prm: dict | None,
+    redirect_uri: str,
+) -> None:
+    """Register a new client at the provider and record what it was registered for.
+
+    Raises:
+        HTTPException: 502 when registration fails.
+    """
+    scopes = list(eo.get("scopes") or [])
+    try:
+        client_id, client_secret = await oauth_engine.register_dcr_client(
+            cfg=cfg,
+            redirect_uri=redirect_uri,
+            scopes=scopes,
+            prm=prm,
+        )
+    except oauth_engine.OAuthEngineError as exc:
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            detail=f"dynamic client registration failed: {exc}",
+        ) from exc
+    logger.info(
+        "egress DCR: registered a new client for provider %s, redirect %s",
+        eo["provider"],
+        redact_url(redirect_uri),
+    )
+    eo["client_id"] = client_id
+    eo["client_secret_encrypted"] = encrypt_credential(client_secret) if client_secret else None
+    eo["dcr_provider"] = eo["provider"]
+    eo["dcr_redirect_uri"] = redirect_uri
+    eo["dcr_scopes"] = scopes
+
+
+def _finalize_dcr_secret(
+    cfg: OAuthProviderConfig,
+    eo: dict,
+) -> None:
+    """Drop the secret of a public DCR client; require one for a confidential client.
+
+    A NONE-style client authenticates with PKCE alone, so it keeps no secret even
+    though some authorization servers (Atlassian's among them) return one anyway:
+    persisting a credential the token leg never reads is needless exposure.
+
+    Raises:
+        HTTPException: 502 when a confidential client has no secret.
+    """
+    if cfg.token_endpoint_auth_style == TokenEndpointAuthStyle.NONE:
+        eo["client_secret_encrypted"] = None
+    elif not eo.get("client_secret_encrypted"):
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            detail="DCR returned no client_secret for a confidential client",
+        )
+
+
+async def _register_or_reuse_dcr_client(
+    cfg: OAuthProviderConfig,
+    eo: dict,
+    body: EgressConfigRequest,
+    server: dict,
+) -> None:
+    """Complete ``eo`` with a client for a ``requires_dcr`` provider, in place.
+
+    The provider mandates RFC 7591 DCR, so there is no valid static operator app:
+    the gateway registers its own client here, at config time, and persists the
+    client_id on the server entry (one client per server, shared by all users;
+    only the vaulted token is per-user). The stored client is kept while it still
+    fits the provider, callback URL and scopes, so a plain re-save does not churn
+    registrations. Scopes are validated before any registration, so a bad config
+    never leaves an orphaned client at the authorization server.
+
+    Raises:
+        HTTPException: 400 for an invalid request or unsupported scopes, 502 when
+            the provider's metadata or registration endpoint fails.
+    """
+    stored = server.get("egress_oauth") or {}
+    redirect_uri = _callback_url()
+    scopes = list(eo.get("scopes") or [])
+    reuse_cid = _dcr_client_to_reuse(body, stored, eo["provider"], redirect_uri, scopes)
+    prm = await _fetch_dcr_metadata(cfg, registering=reuse_cid is None)
+    _check_scopes_supported(scopes, prm)
+    if reuse_cid:
+        _apply_reused_dcr_client(eo, body, stored, reuse_cid)
+    else:
+        await _register_new_dcr_client(cfg, eo, prm, redirect_uri)
+    _finalize_dcr_secret(cfg, eo)
+
+
 def build_oauth_provider_config(
     *,
     provider: str,
@@ -962,14 +1586,16 @@ def build_oauth_provider_config(
     custom_resource: str | None = None,
     expected_issuer: str | None = None,
     prior_secret_encrypted: str | None = None,
+    dcr_supported: bool = False,
 ) -> dict:
     """Validate and build a provider OAuth config (the ``EgressOAuthConfig`` shape)
     with the client_secret encrypted. Shared by per-user egress (``oauth_user``)
     and backend-auth discovery so the SSRF/validation stays in one place.
 
     Raises ``HTTPException(400)`` on invalid input. ``client_secret`` blank keeps
-    ``prior_secret_encrypted`` (edit); a custom public client (token_auth_style
-    'none') carries no secret.
+    ``prior_secret_encrypted`` (edit); a custom public client carries no secret. A
+    ``requires_dcr`` provider is refused unless ``dcr_supported``; the caller then
+    completes the client with ``_register_or_reuse_dcr_client``.
     """
     if provider not in list_provider_names():
         raise HTTPException(
@@ -988,43 +1614,91 @@ def build_oauth_provider_config(
         "expected_issuer": _validated_expected_issuer(expected_issuer),
     }
     if provider == "custom":
-        for field, url, profile in (
-            ("custom_authorize_url", custom_authorize_url, PROXY_PROFILE),
-            ("custom_token_url", custom_token_url, CREDENTIALED_OAUTH_PROFILE),
-        ):
-            try:
-                validate_url(url or "", profile=profile, require_https=True, resolve=False)
-            except UrlValidationError as exc:
-                raise HTTPException(
-                    status.HTTP_400_BAD_REQUEST, detail=f"{field} rejected: {exc}"
-                ) from exc
-        if custom_resource:
-            pr = urlparse(custom_resource)
-            if pr.scheme != "https" or not pr.netloc or pr.fragment:
-                raise HTTPException(
-                    status.HTTP_400_BAD_REQUEST,
-                    detail="custom_resource rejected: must be an absolute https "
-                    "URI without a fragment",
-                )
+        _validate_custom_provider_urls(custom_authorize_url, custom_token_url, custom_resource)
     try:
-        resolve_provider(eo)
+        cfg = resolve_provider(eo)
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    is_public_client = provider == "custom" and custom_token_auth_style == "none"  # nosec B105 - auth style enum value, not a credential
-    if is_public_client:
-        if not (client_id or "").strip():
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                detail="client_id required when custom_token_auth_style is 'none'",
-            )
-        eo["client_secret_encrypted"] = None
-    else:
-        if client_secret:
-            eo["client_secret_encrypted"] = encrypt_credential(client_secret)
-        else:
-            eo["client_secret_encrypted"] = prior_secret_encrypted
-        if not eo["client_secret_encrypted"]:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="client_secret required")
+    _apply_provider_scopes(cfg, eo)
+    if cfg.requires_dcr:
+        _require_dcr_support(provider, dcr_supported)
+        return eo
+    _apply_client_secret(
+        eo, provider, custom_token_auth_style, client_id, client_secret, prior_secret_encrypted
+    )
+    return eo
+
+
+def provider_requires_dcr(
+    provider: str,
+) -> bool:
+    """Return whether a built-in provider gets its client from dynamic registration.
+
+    An unknown or ``custom`` provider returns False, so the caller's normal
+    validation (``build_oauth_provider_config``) still reports it.
+    """
+    cfg = PROVIDER_REGISTRY.get(provider)
+    return bool(cfg and cfg.requires_dcr)
+
+
+def build_discovery_dcr_config(
+    *,
+    server: dict,
+    provider: str,
+    scopes: list[str],
+    expected_issuer: str | None = None,
+) -> dict:
+    """Build a discovery-identity OAuth config that reuses the server's egress client.
+
+    A dynamic-client-registration provider (``atlassian-rovo``) has no client an
+    operator can type in, and only the per-user egress save registers one. The
+    discovery consent returns through the same egress callback URL, so the client
+    egress registered fits it as long as it was registered for this provider and
+    for scopes that cover the requested ones. That is the check egress applies
+    before reusing its own client.
+
+    Args:
+        server: The stored server document, including ``egress_oauth``.
+        provider: The provider requested for discovery.
+        scopes: The requested discovery scopes; empty means the provider defaults.
+        expected_issuer: Optional issuer pin, validated as for egress.
+
+    Returns:
+        The discovery ``oauth`` config, carrying the egress ``client_id`` and no secret.
+
+    Raises:
+        HTTPException: 400 when the server has no fitting egress client yet.
+    """
+    egress = server.get("egress_oauth") or {}
+    if server.get("egress_auth_mode") != "oauth_user" or not egress.get("client_id"):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail=f"provider '{provider}' uses dynamic client registration. Save this "
+            f"server's per-user egress configuration with provider '{provider}' first, "
+            "so the gateway registers a client that discovery can reuse",
+        )
+    eo = build_oauth_provider_config(
+        provider=provider,
+        client_id=egress["client_id"],
+        client_secret=None,
+        scopes=scopes,
+        expected_issuer=expected_issuer,
+        dcr_supported=True,
+    )
+    if not _stored_dcr_client_reusable(egress, provider, _callback_url(), eo["scopes"]):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="the server's egress client was registered for another provider, "
+            "callback URL or a narrower scope set. Save the egress configuration "
+            f"with provider '{provider}' and these scopes first",
+        )
+    for key in ("dcr_provider", "dcr_redirect_uri", "dcr_scopes"):
+        eo[key] = egress.get(key)
+    logger.info(
+        "discovery identity reuses the egress DCR client for provider %s on %s",
+        provider,
+        server.get("path"),
+    )
     return eo
 
 
@@ -1050,6 +1724,13 @@ async def configure_egress_auth(
     server = await server_service.get_server_info(server_path, include_credentials=True)
     if not server:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="server not found")
+    if managed_openapi_slug(server):
+        # The OpenAPI MCP server service sets this server's egress mode from its
+        # targets' credential modes (issue #2022); a manual change would break it.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="egress auth for an OpenAPI MCP server is set per target with credential_mode",
+        )
 
     if body.egress_auth_mode == "none":
         server["egress_auth_mode"] = "none"
@@ -1069,7 +1750,11 @@ async def configure_egress_auth(
             prior_secret_encrypted=(server.get("egress_oauth") or {}).get(
                 "client_secret_encrypted"
             ),
+            dcr_supported=True,
         )
+        cfg = resolve_provider(eo)
+        if cfg.requires_dcr:
+            await _register_or_reuse_dcr_client(cfg, eo, body, server)
         server["egress_auth_mode"] = "oauth_user"
         server["egress_oauth"] = eo
     elif body.egress_auth_mode == "obo_exchange":
@@ -1110,7 +1795,23 @@ async def configure_egress_auth(
     else:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="invalid egress_auth_mode")
 
-    if not await server_service.update_server(server_path, server):
+    if body.list_tools_before_consent and server["egress_auth_mode"] not in (
+        LIST_BEFORE_CONSENT_MODES
+    ):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="list_tools_before_consent requires egress_auth_mode oauth_user or pat",
+        )
+    server["egress_list_tools_before_consent"] = body.list_tools_before_consent
+    logger.info(
+        "egress config: %s list_tools_before_consent=%s",
+        server_path,
+        body.list_tools_before_consent,
+    )
+
+    if not await server_service.update_server(
+        server_path, server, updated_fields=list(_EGRESS_CONFIG_FIELDS)
+    ):
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail="update failed")
     return _egress_config_view(server)
 
@@ -1196,6 +1897,13 @@ async def _resolve_pat_server(
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="server not found")
     if server.get("egress_auth_mode") != "pat" or not server.get("egress_oauth"):
         raise HTTPException(status.HTTP_409_CONFLICT, detail="server is not configured for pat")
+    if managed_openapi_slug(server):
+        # One key per target, bound to the target's base URL (issue #2022).
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="this is an OpenAPI MCP server: submit a key per target at "
+            "/api/openapi-servers/{slug}/targets/{name}/my-credential",
+        )
     return server_path, server
 
 
@@ -1211,15 +1919,16 @@ async def set_egress_pat(
 
     The PAT is write-only: it is stored, never returned. ``sub`` comes from the
     verified ingress identity; only an admin may override it via ``body.sub``.
-    A mandatory, bounded lifetime (``ttl_value`` + ``ttl_unit``, capped at 30
-    days) is enforced here and re-checked at vend.
+    A mandatory, bounded lifetime (``ttl_value`` + ``ttl_unit``, capped at
+    ``EGRESS_PAT_MAX_TTL_DAYS``, 30 days by default) is enforced here and
+    re-checked at vend.
     """
     _feature_enabled_or_404()
     if not body.secret:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="secret is required")
     # sub override is admin-only (403 for a non-admin, 400 if it omits the target
-    # auth_method); self-submit derives both from the verified identity.
-    auth_method, sub = _resolve_target_principal(body.sub, body.auth_method, user_context)
+    # auth_method); self-submit derives the principal from the verified identity.
+    principal = _resolve_target_principal(body.sub, body.auth_method, user_context)
     try:
         ttl_seconds = _resolve_pat_ttl_seconds(body.ttl_value, body.ttl_unit)
     except ValueError as exc:
@@ -1227,9 +1936,9 @@ async def set_egress_pat(
 
     server_path, server = await _resolve_pat_server(server_path)
 
-    # The resolved auth_method is the vault partition (the target's for an
-    # on-behalf write); a non-per-user method can never own a per-user PAT.
-    if not is_per_user_auth_method(auth_method):
+    # The resolved principal is the vault partition (the target's for an
+    # on-behalf write); a caller without one can never own a per-user PAT.
+    if principal is None:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, detail="this caller cannot store a per-user PAT"
         )
@@ -1256,7 +1965,12 @@ async def set_egress_pat(
     # space. It cannot land on a discovery entry: those have their own addresses.
     try:
         await get_secret_store().put_token(
-            auth_method, sub, provider, server_path, token, purpose=keys.EGRESS_PURPOSE
+            principal.auth_method,
+            principal.user_id,
+            provider,
+            server_path,
+            token,
+            purpose=keys.EGRESS_PURPOSE,
         )
     except SecretStoreError as exc:
         # Fail closed: nothing partially written.
@@ -1273,7 +1987,7 @@ async def set_egress_pat(
     return {
         "path": server_path,
         "configured": True,
-        "sub": sub,
+        "sub": principal.user_id,
         "updated_at": now.isoformat(),
         "expires_at": token.expires_at,
     }
@@ -1292,17 +2006,17 @@ async def get_egress_pat_status(
     admin passing ``?sub=`` must also pass ``?auth_method=`` (the target's).
     """
     _feature_enabled_or_404()
-    target_auth_method, target_sub = _resolve_target_principal(sub, auth_method, user_context)
+    principal = _resolve_target_principal(sub, auth_method, user_context)
     server_path, server = await _resolve_pat_server(server_path)
-    if not is_per_user_auth_method(target_auth_method):
+    if principal is None:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, detail="this caller cannot own a per-user PAT"
         )
     provider = server["egress_oauth"]["provider"]
     try:
         token = await get_egress_auth_service().get_pat_status(
-            auth_method=target_auth_method,
-            user_id=target_sub,
+            auth_method=principal.auth_method,
+            user_id=principal.user_id,
             provider=provider,
             server_path=server_path,
         )
@@ -1328,17 +2042,17 @@ async def delete_egress_pat(
     target's ingress auth method); a non-admin passing ``?sub=`` is rejected 403.
     """
     _feature_enabled_or_404()
-    target_auth_method, target_sub = _resolve_target_principal(sub, auth_method, user_context)
+    principal = _resolve_target_principal(sub, auth_method, user_context)
     server_path, server = await _resolve_pat_server(server_path)
-    if not is_per_user_auth_method(target_auth_method):
+    if principal is None:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, detail="this caller cannot own a per-user PAT"
         )
     provider = server["egress_oauth"]["provider"]
     try:
         await get_egress_auth_service().delete_pat(
-            auth_method=target_auth_method,
-            user_id=target_sub,
+            auth_method=principal.auth_method,
+            user_id=principal.user_id,
             provider=provider,
             server_path=server_path,
         )
@@ -1365,10 +2079,10 @@ async def list_available_egress_servers(
     """
     _feature_enabled_or_404()
 
-    # Only per-user principals can connect an account; non-per-user callers
-    # (e.g. federation/network-trusted) get an empty list rather than an error.
-    auth_method = user_context.get("auth_method") or ""
-    if not is_per_user_auth_method(auth_method):
+    # Only per-user principals can connect an account, the same rule the initiate
+    # route applies; non-per-user callers (e.g. federation/network-trusted) get an
+    # empty list rather than an error.
+    if vault_principal(user_context) is None:
         return []
 
     # "*" in accessible_servers = unrestricted (admin); otherwise the user only
@@ -1383,6 +2097,10 @@ async def list_available_egress_servers(
     for path, server in all_servers.items():
         mode = server.get("egress_auth_mode")
         if mode not in ("oauth_user", "pat") or not server.get("egress_oauth"):
+            continue
+        if managed_openapi_slug(server):
+            # OpenAPI MCP servers take one key per target through
+            # /api/openapi-servers/{slug}/targets/{name}/my-credential (issue #2022).
             continue
         if not unrestricted and str(path).lstrip("/") not in accessible_norm:
             continue
@@ -1471,10 +2189,19 @@ class InitiateRequest(BaseModel):
 async def initiate_consent(
     request: Request,
     body: InitiateRequest,
-    user_context: Annotated[dict, Depends(nginx_proxied_auth)],
+    response: Response,
     _csrf: Annotated[None, Depends(verify_csrf_token_flexible)] = None,
 ):
-    """Begin the OAuth consent for the current user; returns the authorize URL."""
+    """Begin the OAuth consent for the current user; returns the authorize URL.
+
+    Also sets this consent's cookie on the response, so the consent completes
+    only in the browser that called this route (the frontend's same-origin XHR
+    stores it in that browser). The caller is the request's own browser session
+    (``browser_session_context``: the session cookie, never a bearer or an
+    internal token), so a bearer caller, which skips CSRF, cannot get a state
+    bound to the user plus its matching consent secret. CSRF still applies to
+    the browser caller.
+    """
     _feature_enabled_or_404()
     server_path = body.server_path
     if not server_path.startswith("/"):
@@ -1489,24 +2216,34 @@ async def initiate_consent(
             status.HTTP_400_BAD_REQUEST, detail="server has no per-user egress auth configured"
         )
 
-    auth_method = user_context.get("auth_method") or ""
-    if not is_per_user_auth_method(auth_method):
+    # Web-only, enforced: the consent cookie must land in the user's browser.
+    user_context = await browser_session_context(request)
+    if user_context is None:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail="connecting an account must start from a signed-in browser session",
+        )
+
+    # The vault principal (canonical auth_method; the auth-server's egress_user)
+    # must match the one the vend reads from the mcp-proxy token so one human maps
+    # to one vault bucket regardless of token type / provider. See #933.
+    principal = vault_principal(user_context)
+    if principal is None:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, detail="this caller cannot connect a per-user account"
         )
 
+    binding = new_browser_binding()
     try:
         url = await get_egress_auth_service().build_consent_url(
-            auth_method=auth_method,
-            # Canonical egress user (OIDC sub, else username): must match the id the
-            # vend path derives from the mcp-proxy token so one human maps to one
-            # vault bucket regardless of token type / provider. See #933.
-            user_id=user_context.get("egress_user") or user_context.get("username") or "",
+            auth_method=principal.auth_method,
+            user_id=principal.user_id,
             client_id_audit=user_context.get("client_id") or "",
             session_id=user_context.get("session_id") or "",
             server_path=server_path,
             egress_oauth=server["egress_oauth"],
             server=server,
+            browser_binding=binding.digest,
         )
     except ValueError as exc:
         # 503, not 409: a linked version document is missing or has no endpoint,
@@ -1515,6 +2252,8 @@ async def initiate_consent(
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, detail="server versions are not available"
         ) from exc
+    except EgressClientNotRegistered as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except EgressAuthError as exc:
         # build_consent_url now validates the client secret before redirecting, so a
         # server missing it fails here instead of after a pointless round trip to
@@ -1529,6 +2268,7 @@ async def initiate_consent(
                 "auth config and try again."
             ),
         ) from exc
+    set_consent_cookie(response, request, binding)
     return {"authorize_url": url}
 
 
@@ -1539,36 +2279,102 @@ async def egress_callback(
     state: str = "",
     iss: str = "",
 ):
-    """Provider redirect target. No ingress auth -- the signed+encrypted state is
-    the authority. Verifies state (TTL + single-use + account-swap), exchanges the
-    code, and stores the token. Reached via nginx -> registry (no /validate).
+    """Provider redirect target. No ingress auth (reached via nginx -> registry,
+    no /validate), so the browser's session cookie is resolved here: the token is
+    stored only when the browser that started the consent (it holds the consent
+    cookie) is authenticated as the principal bound in the signed+encrypted
+    state. Verifies state (single-use + TTL + browser binding + account-swap),
+    exchanges the code, and stores the token.
+
+    The state is decoded once, here, and its single-use nonce is consumed once,
+    right after, by ``EgressAuthService.begin_callback``: before the ``code``
+    check and before any other refusal, so every exit after it has already
+    burned the state (a provider error such as ``?error=access_denied`` sends
+    only the state). Every response after the decode expires that consent's
+    cookie. When the replay store cannot burn the state, or the callback raises
+    an error it does not handle, the response is a 503 that still expires the
+    cookie: without its cookie the state fails the browser binding, so nobody
+    can complete it.
 
     ``iss`` is the RFC 9207 issuer the provider names in its reply. It is checked
-    against the server's ``expected_issuer`` when one is configured."""
-    if not code or not state:
+    against the ``expected_issuer`` snapshot in the state when one is configured."""
+    if not state:
         return HTMLResponse("<h3>Connection failed: missing code/state.</h3>", status_code=400)
 
-    # The provider+server are bound in the signed state; we resolve the server's
-    # egress config to get client_id/secret for the code exchange. We decode the
-    # state-bound server_path indirectly via handle_callback, so fetch by the
-    # state after a light pre-decode is avoided -- instead the service needs the
-    # egress_oauth; resolve it from the state's server_path.
-    from registry.egress_auth.state_codec import InvalidState, decode_state
+    # Feature gate applies to BOTH purposes. Discovery borrows a vaulted per-user
+    # token, so EGRESS_AUTH_ENABLED is a hard requirement for it too; exempting it
+    # here previously let a discovery consent write into the egress vault on a
+    # deployment whose vend path was switched off. It runs before the decode so
+    # that every exit after the decode is one that expires the consent cookie.
+    _feature_enabled_or_404()
 
+    # The provider+server are bound in the signed state; the server's egress
+    # config (client_id/secret for the code exchange) is resolved from the state's
+    # server_path. The only decode of this state.
     try:
         st = decode_state(state)
     except InvalidState:
         return HTMLResponse("<h3>Connection failed: invalid state.</h3>", status_code=400)
 
-    # Feature gate applies to BOTH purposes. Discovery borrows a vaulted per-user
-    # token, so EGRESS_AUTH_ENABLED is a hard requirement for it too; exempting it
-    # here previously let a discovery consent write into the egress vault on a
-    # deployment whose vend path was switched off.
-    _feature_enabled_or_404()
+    try:
+        try:
+            await get_egress_auth_service().begin_callback(st)
+        except EgressAuthError as exc:
+            # Replayed, expired, or not a consent state: nothing to complete.
+            logger.warning(f"egress callback refused the state type={type(exc).__name__}")
+            response = _callback_no_code() if not code else _callback_not_completed()
+        else:
+            # The provider declined or failed (the user cancelled, for example)
+            # when there is no code; the state is already burned.
+            response = (
+                await _complete_callback(request, code, st, iss or None)
+                if code
+                else _callback_no_code()
+            )
+    except ReplayGuardUnavailable as exc:
+        # begin_callback runs before any code exchange or vault write, so neither
+        # happened. The message names only the database error type, never the
+        # nonce.
+        logger.error(
+            "egress callback refused server=%s purpose=%s code_present=%s: %s",
+            st.server_path,
+            st.purpose,
+            bool(code),
+            exc,
+        )
+        response = _callback_temporarily_unavailable()
+    except Exception as exc:
+        # Anything else (an unhandled error from session resolution, the server
+        # lookup, or the service) would otherwise escape as a 500 that keeps the
+        # consent cookie, and with it a state the browser binding still accepts.
+        response = _refuse_after_unexpected_error(st, bool(code), exc)
+    clear_consent_cookie(response, request, st.browser_binding)
+    return response
 
+
+async def _complete_callback(
+    request: Request,
+    code: str,
+    st: OAuthState,
+    response_issuer: str | None,
+) -> HTMLResponse:
+    """Run the callback checks for a consumed consent state and store the token.
+
+    The caller has already consumed the state's nonce (``begin_callback``), so
+    every refusal here only returns its page.
+
+    Args:
+        request: The callback request; carries the session and consent cookies.
+        code: The provider's authorization code.
+        st: The decoded consent state.
+        response_issuer: The RFC 9207 ``iss`` the provider sent, or None.
+
+    Returns:
+        The page to show: connected, or why the connection was not saved.
+    """
     server = await server_service.get_server_info(st.server_path, include_credentials=True)
     if not server:
-        return HTMLResponse("<h3>Connection failed: server not configured.</h3>", status_code=400)
+        return _callback_server_not_configured()
     # Resolve the code-exchange config from the state-bound purpose: discovery
     # uses the server's own backend-auth oauth config, egress uses egress_oauth.
     if st.purpose == "discovery":
@@ -1576,60 +2382,45 @@ async def egress_callback(
     else:
         oauth_cfg = server.get("egress_oauth")
     if not oauth_cfg:
-        return HTMLResponse("<h3>Connection failed: server not configured.</h3>", status_code=400)
-    # Account-swap guard: cross-check the live session principal when present.
-    # The provider redirect often lands in a fresh tab with a valid session
-    # cookie (same browser), in which case we enforce it; if there is no live
-    # session, the signed+single-use state remains the authority (handle_callback
-    # still enforces TTL + replay + the state-bound (user, auth_method)).
-    current_user = None
-    current_method = None
-    session_cookie = request.cookies.get(settings.session_cookie_name)
-    if session_cookie:
-        try:
-            # Pass the cookie explicitly: nginx_proxied_auth's `session` is a
-            # FastAPI Cookie(...) param only populated by dependency injection, so
-            # a direct call without it always sees session=None (the account-swap
-            # guard would silently never engage).
-            ctx = await nginx_proxied_auth(request, session=session_cookie)
-            # Compare on the canonical egress user (OIDC sub, else username) so the
-            # account-swap guard matches the id the consent state was built with.
-            current_user = ctx.get("egress_user") or ctx.get("username")
-            current_method = ctx.get("auth_method")
-        except Exception:  # nosec B110 - best-effort auth context for account-swap guard
-            pass
+        return _callback_server_not_configured()
+    # Account-swap guard: the browser completing the provider redirect must be
+    # live as the principal bound in the state. Fail closed with no session or an
+    # unresolvable one: otherwise a consent link minted by one user and opened in
+    # another (unauthenticated) browser stores the second browser's upstream
+    # token in the first user's bucket. The browser's session comes from its
+    # session cookie only (browser_session_context); a session cookie sent more
+    # than once is refused like a missing one: another host under the parent
+    # domain can add the second, and the browser's order of the two is that
+    # host's to choose. Compare on the vault principal so the guard matches the
+    # principal the consent state was bound to at initiate.
+    ctx = await browser_session_context(request)
+    principal = vault_principal(ctx) if ctx is not None else None
+    if principal is None:
+        return _callback_sign_in_required()
 
     try:
         conn = await get_egress_auth_service().handle_callback(
             code=code,
-            state_blob=state,
+            state=st,
             egress_oauth=oauth_cfg,
-            current_user_id=current_user,
-            current_auth_method=current_method,
-            response_issuer=iss or None,
+            principal=principal,
+            browser_secret=read_browser_secret(request, st.browser_binding),
+            response_issuer=response_issuer,
         )
+    except ConsentStartedInAnotherBrowser:
+        # Not a configuration fault: the browser holds no cookie for this consent.
+        # Either the link was carried to another browser, or someone else started
+        # the consent and is trying to land their provider account in this user's
+        # vault.
+        logger.warning("egress callback refused: consent completed outside its starting browser")
+        return _callback_other_browser()
     except EgressAuthError as exc:
         # Detail to server logs only. Do NOT reflect the exception text into the
         # browser response: EgressAuthError messages embed internal state (e.g.
         # decryption / SECRET_KEY hints, wrapped upstream errors) -- a
         # stack-trace/internal-detail exposure. Show a generic message.
-        #
-        # "Connection failed" was that generic message, and it cost real debugging
-        # time: it reads as a network fault, so the first place people look is DNS,
-        # TLS and firewalls, none of which are ever the cause here. By this point
-        # the request has arrived and been processed. Name the two things an
-        # operator can act on, and say where the reason is, without reproducing it.
         logger.warning(f"egress callback failed type={type(exc).__name__}")
-        return HTMLResponse(
-            "<h3>Could not complete the connection.</h3>"
-            "<p>The request reached the registry, so this is not a network problem. "
-            "Either the sign-in took too long and the request expired, or this "
-            "server's egress OAuth configuration is incomplete.</p>"
-            "<p>Close this tab and try connecting again. If it fails a second time, "
-            "check the server's egress OAuth client ID and client secret. An "
-            "administrator can find the specific reason in the registry logs.</p>",
-            status_code=400,
-        )
+        return _callback_not_completed()
     except SecretStoreError as exc:
         # The code exchange SUCCEEDED but persisting the token to the secret store
         # (Vault/OpenBao) failed — the store already retried transient blips (HA
@@ -1665,9 +2456,12 @@ async def list_connections(
 ):
     """List the current user's egress connections (tokens stripped)."""
     _feature_enabled_or_404()
+    principal = vault_principal(user_context)
+    if principal is None:
+        return []
     conns = await get_egress_auth_service().list_connections(
-        auth_method=user_context.get("auth_method") or "",
-        user_id=user_context.get("egress_user") or user_context.get("username") or "",
+        auth_method=principal.auth_method,
+        user_id=principal.user_id,
     )
     return [c.model_dump() for c in conns]
 
@@ -1684,11 +2478,15 @@ async def disconnect(
     _feature_enabled_or_404()
     if not server_path.startswith("/"):
         server_path = "/" + server_path
-    await get_egress_auth_service().disconnect(
-        auth_method=user_context.get("auth_method") or "",
-        user_id=user_context.get("egress_user") or user_context.get("username") or "",
-        provider=provider,
-        server_path=server_path,
-        purpose=keys.EGRESS_PURPOSE,
-    )
+    # A caller without a per-user principal owns no vault entry, so there is
+    # nothing to delete; the answer is the same as for an entry already gone.
+    principal = vault_principal(user_context)
+    if principal is not None:
+        await get_egress_auth_service().disconnect(
+            auth_method=principal.auth_method,
+            user_id=principal.user_id,
+            provider=provider,
+            server_path=server_path,
+            purpose=keys.EGRESS_PURPOSE,
+        )
     return {"status": "revoked"}

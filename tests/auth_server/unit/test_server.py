@@ -98,6 +98,8 @@ class TestMaskingFunctions:
             "X-Api-Key": "k123456",
             "X-Access-Token": "t123456",
             "Accept": "application/json",
+            "X-Mcp-Connector-Binding": "YOUR_NGINX_MARKER",
+            "x-mcp-connector-url": "https://gateway.example/mcp?key=YOUR_QUERY_SECRET",
         }
 
         masked = mask_headers(headers)
@@ -107,6 +109,8 @@ class TestMaskingFunctions:
         assert masked["Cookie"] == "***MASKED***"
         assert masked["X-Api-Key"] == "***MASKED***"
         assert masked["X-Access-Token"] == "***MASKED***"
+        assert masked["X-Mcp-Connector-Binding"] == "***MASKED***"
+        assert masked["x-mcp-connector-url"] == "***MASKED***"
         assert masked["Authorization"].startswith("Bearer ")
         assert "eyJabc.def.ghi" not in masked["Authorization"]
         # Non-sensitive headers pass through untouched.
@@ -998,6 +1002,90 @@ class TestValidateEndpoint:
             assert data["username"] == "testuser"
 
     @patch("auth_server.server.get_auth_provider")
+    def test_validate_ignores_forged_cognito_headers(
+        self,
+        mock_get_provider,
+        mock_cognito_provider,
+        auth_env_vars,
+        mock_scope_repository_with_data,
+    ):
+        """A request with forged X-User-Pool-Id/X-Client-Id/X-Region validates as one without."""
+        mock_get_provider.return_value = mock_cognito_provider
+        import auth_server.server as server_module
+
+        request_headers = {
+            "Authorization": "Bearer test-token",
+            "X-Original-URL": "https://example.com/test-server/mcp",
+        }
+        forged = {
+            "X-User-Pool-Id": "us-east-1_ATTACKERPOOL",
+            "X-Client-Id": "attacker-client",
+            "X-Region": "eu-west-1",
+        }
+        identity_headers = ("x-user", "x-username", "x-client-id", "x-scopes", "x-auth-method")
+        with patch(
+            "auth_server.server.get_scope_repository", return_value=mock_scope_repository_with_data
+        ):
+            client = TestClient(server_module.app)
+            plain = client.get("/validate", headers=request_headers)
+            with_forged = client.get("/validate", headers={**request_headers, **forged})
+
+        assert (with_forged.status_code, with_forged.json()) == (plain.status_code, plain.json())
+        assert {h: with_forged.headers.get(h) for h in identity_headers} == {
+            h: plain.headers.get(h) for h in identity_headers
+        }
+        assert (
+            mock_cognito_provider.validate_token.call_args_list[0]
+            == (mock_cognito_provider.validate_token.call_args_list[1])
+        )
+
+    @patch("auth_server.server.get_auth_provider")
+    def test_validate_refuses_a_provider_without_validate_token(
+        self,
+        mock_get_provider,
+        auth_env_vars,
+        mock_scope_repository_with_data,
+    ):
+        """A provider that cannot validate tokens fails closed instead of trusting client headers.
+
+        The removed fallback validated the bearer against whatever Cognito pool
+        and client the request named, so a caller could pick a pool it controls.
+        """
+        import auth_server.server as server_module
+
+        mock_get_provider.return_value = MagicMock(spec=["get_provider_info"])
+        header_validator = MagicMock(
+            return_value={
+                "valid": True,
+                "method": "cognito",
+                "username": "attacker",
+                "groups": [],
+                "scopes": [],
+                "client_id": "attacker-client",
+                "data": {},
+            }
+        )
+        with (
+            patch.object(server_module.validator, "validate_token", header_validator),
+            patch(
+                "auth_server.server.get_scope_repository",
+                return_value=mock_scope_repository_with_data,
+            ),
+        ):
+            response = TestClient(server_module.app, raise_server_exceptions=False).get(
+                "/validate",
+                headers={
+                    "Authorization": "Bearer attacker-pool-token",
+                    "X-Original-URL": "https://example.com/test-server/mcp",
+                    "X-User-Pool-Id": "us-east-1_ATTACKERPOOL",
+                    "X-Client-Id": "attacker-client",
+                },
+            )
+
+        assert response.status_code == 500, response.text
+        header_validator.assert_not_called()
+
+    @patch("auth_server.server.get_auth_provider")
     def test_validate_a2a_agent_request_allowed(
         self,
         mock_get_provider,
@@ -1308,6 +1396,10 @@ class TestValidateEndpoint:
             ),
             patch("auth_server.server.signer", test_signer),
             patch("session_store.resolve_session", _fake_resolve),
+            patch(
+                "auth_server.server._gateway_trusted_origins",
+                return_value=frozenset({"https://example.com"}),
+            ),
         ):
             client = TestClient(server_module.app)
 
@@ -1316,6 +1408,8 @@ class TestValidateEndpoint:
                 headers={
                     "Cookie": f"mcp_gateway_session={valid_session_cookie}",
                     "X-Original-URL": "https://example.com/test-server/mcp",
+                    "X-Original-Method": "POST",
+                    "Origin": "https://example.com",
                 },
             )
 
@@ -2608,8 +2702,18 @@ class TestOAuth2CallbackTokenStorage:
     # point of the server-side store is to keep the cookie small.
     COOKIE_SIZE_CEILING_BYTES = 512
 
-    def _call_oauth2_callback(self) -> tuple[dict, str]:
+    def _call_oauth2_callback(
+        self,
+        subject: str | None = "12345",
+        id_token: str | None = "mock-id-token",
+    ) -> tuple[dict, str]:
         """Drive the real oauth2_callback endpoint with create_session mocked.
+
+        Args:
+            subject: The subject map_user_info resolves, or None for none.
+            id_token: The id_token in the token response, or None to omit it.
+                A login whose token response carries an id_token is OIDC and
+                is refused without a subject.
 
         Returns (kwargs, session_cookie_value) so tests can assert what would
         have landed in the persistent record AND can verify the cookie value
@@ -2621,8 +2725,9 @@ class TestOAuth2CallbackTokenStorage:
             "access_token": "mock-access-token-value",
             "refresh_token": "mock-refresh-token-value",
             "expires_in": 3600,
-            "id_token": "mock-id-token",
         }
+        if id_token is not None:
+            mock_token_data["id_token"] = id_token
         mock_user_info = {
             "sub": "testuser",
             "email": "test@example.com",
@@ -2662,6 +2767,7 @@ class TestOAuth2CallbackTokenStorage:
                     "username": "testuser",
                     "email": "test@example.com",
                     "name": "Test User",
+                    "subject": subject,
                     "groups": [],
                 },
             ),
@@ -2683,10 +2789,11 @@ class TestOAuth2CallbackTokenStorage:
         return captured, session_cookie
 
     def test_login_without_subject_warns(self, caplog):
-        # The mocked map_user_info yields no subject: bearer tokens minted from
-        # this session will be refused at the egress vend, so say so at login.
+        # A GitHub login (no id_token) whose mapping yields no subject still
+        # logs in: bearer tokens minted from this session will be refused at the
+        # egress vend, so say so at login.
         with caplog.at_level("WARNING"):
-            kwargs, _cookie = self._call_oauth2_callback()
+            kwargs, _cookie = self._call_oauth2_callback(subject=None, id_token=None)
         assert kwargs["subject"] is None
         assert any("yielded no subject" in rec.getMessage() for rec in caplog.records)
 
@@ -3458,6 +3565,39 @@ class TestEntraBrowserOAuthCloudEndpoints:
         assert config["providers"]["keycloak"]["enabled"] is True
 
 
+class TestOktaBrowserAuthorizationServer:
+    """The browser login uses the Okta authorization server the provider verifies against."""
+
+    @pytest.mark.parametrize("auth_server_id", ["", "default", "aus1example2345"])
+    def test_browser_endpoints_match_the_provider(self, monkeypatch, auth_server_id):
+        """An id_token from the login must come from the issuer the provider accepts.
+
+        With OKTA_AUTH_SERVER_ID set, the provider verifies tokens against that
+        custom authorization server. A login sent to the org server instead
+        returns an id_token whose issuer and signing keys the provider refuses,
+        so every login fails with "ID token verification failed".
+        """
+        from providers.okta import OktaProvider
+
+        from auth_server.server import load_oauth2_config
+
+        monkeypatch.setenv("OKTA_DOMAIN", "dev-123456.okta.com")
+        if auth_server_id:
+            monkeypatch.setenv("OKTA_AUTH_SERVER_ID", auth_server_id)
+        else:
+            monkeypatch.delenv("OKTA_AUTH_SERVER_ID", raising=False)
+
+        browser = load_oauth2_config()["providers"]["okta"]
+        provider = OktaProvider("dev-123456.okta.com", "test-client", "test-secret")
+
+        assert (
+            browser["auth_url"],
+            browser["token_url"],
+            browser["user_info_url"],
+            browser["logout_url"],
+        ) == (provider.auth_url, provider.token_url, provider.userinfo_url, provider.logout_url)
+
+
 class TestOAuth2PkceAndNonce:
     """The OAuth2 flow must use PKCE (S256) and an OIDC nonce.
 
@@ -3663,6 +3803,219 @@ class TestOAuth2PkceAndNonce:
         # The stored verifier was forwarded to the token exchange (PKCE proof).
         _args, kwargs = exchange_mock.call_args
         assert kwargs.get("code_verifier") == "the-code-verifier"
+
+
+class TestKeycloakLoginGroupPaths:
+    """Keycloak login normalizes full-path group claims before session storage.
+
+    The dedicated ``mcpgw_group_paths`` claim emits full paths. One leading ``/``
+    is stripped, so the top-level ``/registry-admins`` keeps admin while a
+    subgroup ``/x/registry-admins`` stays ``x/registry-admins`` and is dropped
+    by the scope-derived group filter instead of colliding with the admin group.
+    """
+
+    _MAPPED_GROUPS = frozenset({"registry-admins", "mcp-registry-user"})
+
+    def _login(
+        self,
+        token_data: dict,
+        id_token_claims: dict | None = None,
+        user_info: dict | None = None,
+    ):
+        """Drive the Keycloak callback. Returns (response, filter_input, session_kwargs)."""
+        from auth_server import server as srv
+        from auth_server.server import app, signer
+
+        temp_cookie = signer.dumps(
+            {
+                "state": "test-state",
+                "provider": "keycloak",
+                "callback_uri": "http://localhost:8888/oauth2/callback/keycloak",
+                "nonce": "expected-nonce",
+                "code_verifier": "the-code-verifier",
+            }
+        )
+        session_kwargs: dict = {}
+        filter_input: dict = {}
+
+        async def _fake_create_session(**kwargs):
+            session_kwargs.update(kwargs)
+            return "fake-session-id"
+
+        async def _mapped_group_names():
+            filter_input["called"] = True
+            return self._MAPPED_GROUPS
+
+        fake_provider = MagicMock()
+        fake_provider.validate_id_token.return_value = id_token_claims
+
+        patched_config = dict(srv.OAUTH2_CONFIG)
+        patched_config["providers"] = dict(patched_config.get("providers", {}))
+        patched_config["providers"]["keycloak"] = {
+            "client_id": "gateway-web",
+            "user_info_url": "https://idp.example.com/userinfo",
+            "username_claim": "preferred_username",
+            "email_claim": "email",
+            "name_claim": "name",
+            "groups_claim": "groups",
+        }
+
+        client = TestClient(app, raise_server_exceptions=False)
+        with (
+            patch.object(srv, "OAUTH2_CONFIG", patched_config),
+            patch.object(srv, "IDP_USER_GROUP_FALLBACK_ENABLED_PROVIDERS", []),
+            patch(
+                "auth_server.server.exchange_code_for_token",
+                AsyncMock(return_value=token_data),
+            ),
+            patch("auth_server.server.get_user_info", AsyncMock(return_value=user_info)),
+            patch("auth_server.server.get_auth_provider", return_value=fake_provider),
+            patch("group_filter.ALLOWED_IDP_GROUPS", []),
+            patch("group_filter._get_mapped_group_names", _mapped_group_names),
+            patch("session_store.create_session", _fake_create_session),
+        ):
+            response = client.get(
+                "/oauth2/callback/keycloak",
+                params={"code": "test-code", "state": "test-state"},
+                cookies={"oauth2_temp_session": temp_cookie},
+                follow_redirects=False,
+            )
+        return response, filter_input, session_kwargs
+
+    @staticmethod
+    def _id_token_claims(groups, *, claim_name="mcpgw_group_paths") -> dict:
+        return {
+            "sub": "alice-sub",
+            "preferred_username": "alice",
+            "email": "alice@example.com",
+            claim_name: groups,
+        }
+
+    def test_id_token_full_path_admin_group_kept_and_subgroup_dropped(self):
+        from registry.auth.privileged_constants import ADMIN_GROUP_MARKERS
+
+        response, filter_input, session_kwargs = self._login(
+            {"access_token": "at", "id_token": "it"},
+            id_token_claims=self._id_token_claims(
+                ["/registry-admins", "/x/registry-admins", "/mcp-registry-user"]
+            ),
+        )
+
+        assert response.status_code == 302
+        assert filter_input.get("called") is True
+        assert session_kwargs["groups"] == ["registry-admins", "mcp-registry-user"]
+        assert ADMIN_GROUP_MARKERS.intersection(session_kwargs["groups"]) == {"registry-admins"}
+
+    def test_id_token_admin_named_subgroup_alone_grants_no_admin(self):
+        from registry.auth.privileged_constants import ADMIN_GROUP_MARKERS
+
+        response, _filter_input, session_kwargs = self._login(
+            {"access_token": "at", "id_token": "it"},
+            id_token_claims=self._id_token_claims(["/x/registry-admins", "/mcp-registry-user"]),
+        )
+
+        assert response.status_code == 302
+        assert session_kwargs["groups"] == ["mcp-registry-user"]
+        assert not ADMIN_GROUP_MARKERS.intersection(session_kwargs["groups"])
+
+    def test_id_token_legacy_plain_group_names_unchanged(self):
+        response, _filter_input, session_kwargs = self._login(
+            {"access_token": "at", "id_token": "it"},
+            id_token_claims=self._id_token_claims(
+                ["registry-admins", "mcp-registry-user"], claim_name="groups"
+            ),
+        )
+
+        assert response.status_code == 302
+        assert session_kwargs["groups"] == ["registry-admins", "mcp-registry-user"]
+
+    def test_userinfo_fallback_groups_are_normalized(self):
+        response, _filter_input, session_kwargs = self._login(
+            {"access_token": "at"},
+            user_info={
+                "sub": "alice-sub",
+                "preferred_username": "alice",
+                "email": "alice@example.com",
+                "mcpgw_group_paths": ["/registry-admins", "/x/registry-admins"],
+            },
+        )
+
+        assert response.status_code == 302
+        assert session_kwargs["groups"] == ["registry-admins"]
+
+    def test_malformed_id_token_groups_claim_denies_login(self):
+        response, _filter_input, session_kwargs = self._login(
+            {"access_token": "at", "id_token": "it"},
+            id_token_claims=self._id_token_claims({"/registry-admins": True}),
+        )
+
+        assert response.status_code == 401
+        assert session_kwargs == {}
+
+    @pytest.mark.parametrize("use_id_token", [True, False])
+    def test_double_leading_slash_does_not_gain_admin_on_login(self, use_id_token):
+        claims = self._id_token_claims(["//registry-admins", "/mcp-registry-user"])
+        token_data = {"access_token": "at"}
+        if use_id_token:
+            token_data["id_token"] = "it"
+        response, _, session_kwargs = self._login(
+            token_data,
+            id_token_claims=claims if use_id_token else None,
+            user_info=None if use_id_token else claims,
+        )
+        assert response.status_code == 302
+        assert session_kwargs["groups"] == ["mcp-registry-user"]
+
+    def test_malformed_userinfo_groups_claim_denies_login(self):
+        response, _, session_kwargs = self._login(
+            {"access_token": "at"},
+            user_info=self._id_token_claims({"/registry-admins": True}),
+        )
+        assert response.status_code == 401
+        assert session_kwargs == {}
+
+    @pytest.mark.parametrize("use_id_token", [True, False])
+    @pytest.mark.parametrize(
+        ("group_claims", "expected"),
+        [
+            ({"groups": ["/registry-admins", "mcp-registry-user"]}, ["mcp-registry-user"]),
+            ({"groups": ["registry-admins"], "mcpgw_group_paths": []}, []),
+            (
+                {"groups": ["registry-admins"], "mcpgw_group_paths": ["/x/registry-admins"]},
+                [],
+            ),
+            (
+                {"groups": ["/registry-admins"], "mcpgw_group_paths": ["/registry-admins"]},
+                ["registry-admins"],
+            ),
+            (
+                {"groups": {"registry-admins": True}, "mcpgw_group_paths": ["/mcp-registry-user"]},
+                ["mcp-registry-user"],
+            ),
+        ],
+    )
+    def test_claim_cutover_preserves_provenance(self, use_id_token, group_claims, expected):
+        claims = {"sub": "alice-sub", "preferred_username": "alice", **group_claims}
+        response, _, session_kwargs = self._login(
+            {"access_token": "at", **({"id_token": "it"} if use_id_token else {})},
+            id_token_claims=claims if use_id_token else None,
+            user_info=None if use_id_token else claims,
+        )
+        assert response.status_code == 302
+        assert session_kwargs["groups"] == expected
+
+    @pytest.mark.parametrize("use_id_token", [True, False])
+    @pytest.mark.parametrize("malformed", [None, "/registry-admins", {}, [True], ["/ok", 1]])
+    def test_malformed_new_claim_cannot_fall_back_to_legacy_admin(self, use_id_token, malformed):
+        claims = self._id_token_claims(malformed)
+        claims["groups"] = ["registry-admins"]
+        response, _, session_kwargs = self._login(
+            {"access_token": "at", **({"id_token": "it"} if use_id_token else {})},
+            id_token_claims=claims if use_id_token else None,
+            user_info=self._id_token_claims(["/registry-admins"]) if use_id_token else claims,
+        )
+        assert response.status_code == 401
+        assert session_kwargs == {}
 
 
 # =============================================================================
@@ -4662,7 +5015,7 @@ class TestMcpProxyEndpointHeaderPassthrough:
             "provider": "github",
         }
 
-        async def _consent_vend(token, server):
+        async def _consent_vend(token, server, **_kwargs):
             return vend
 
         with (
@@ -4708,7 +5061,7 @@ class TestMcpProxyEndpointHeaderPassthrough:
             "provider": "github",
         }
 
-        async def _consent_vend(token, server):
+        async def _consent_vend(token, server, **_kwargs):
             return vend
 
         with (
@@ -4754,7 +5107,7 @@ class TestMcpProxyEndpointHeaderPassthrough:
         """POST a JSON-RPC body to an egress server whose user has no token."""
         import auth_server.server as server_module
 
-        async def _consent_vend(token, server):
+        async def _consent_vend(token, server, **_kwargs):
             return dict(_CONSENT_VEND)
 
         authorize = authorize or AsyncMock(return_value=None)
@@ -4913,7 +5266,7 @@ class TestMcpProxyEndpointHeaderPassthrough:
             "provider": "github",
         }
 
-        async def _consent_vend(token, server):
+        async def _consent_vend(token, server, **_kwargs):
             return vend
 
         with (
@@ -4956,7 +5309,7 @@ class TestMcpProxyEndpointHeaderPassthrough:
             "provider": "github",
         }
 
-        async def _consent_vend(token, server):
+        async def _consent_vend(token, server, **_kwargs):
             return vend
 
         with (
@@ -4990,7 +5343,7 @@ class TestMcpProxyEndpointHeaderPassthrough:
             "provider": "github",
         }
 
-        async def _consent_vend(token, server):
+        async def _consent_vend(token, server, **_kwargs):
             return vend
 
         with (
@@ -5098,7 +5451,7 @@ class TestMcpProxyEndpointHeaderPassthrough:
         )
         vend_paths = []
 
-        async def vend(_token, registered_server):
+        async def vend(_token, registered_server, **_kwargs):
             vend_paths.append(registered_server)
             return {"access_token": "backend-token"}
 
@@ -5123,7 +5476,7 @@ class TestMcpProxyEndpointHeaderPassthrough:
 
         seen: list[str] = []
 
-        async def vend(_token, registered_server):
+        async def vend(_token, registered_server, **_kwargs):
             seen.append(registered_server)
             return {"access_token": "nested-credential"}
 
@@ -5276,7 +5629,7 @@ class TestMcpProxyOboExchange:
     """
 
     @staticmethod
-    async def _obo_directive_vend(token, server):
+    async def _obo_directive_vend(token, server, **_kwargs):
         return {
             "mode": "obo_exchange",
             "obo_target_audience": "api://outlook-mcp-server",
@@ -6060,7 +6413,7 @@ class TestMcpProxyOboExchange:
         assert sent["authorization"] == "Bearer real-exchanged-token"
 
     @staticmethod
-    async def _keycloak_obo_directive_vend(token, server):
+    async def _keycloak_obo_directive_vend(token, server, **_kwargs):
         return {
             "mode": "obo_exchange",
             "obo_target_audience": "finance-mcp-server",
@@ -6251,7 +6604,7 @@ class TestMcpProxyPatMode:
     def test_pat_hit_injects_and_strips_ingress_creds(self):
         import auth_server.server as server_module
 
-        async def _pat_vend(token, server):
+        async def _pat_vend(token, server, **_kwargs):
             return {"access_token": "ghp_the_pat"}
 
         patch_httpx, captured = _capture_upstream_headers()
@@ -6294,7 +6647,7 @@ class TestMcpProxyPatMode:
         client-supplied copy so only the gateway-injected value reaches upstream."""
         import auth_server.server as server_module
 
-        async def _pat_vend(token, server):
+        async def _pat_vend(token, server, **_kwargs):
             return {
                 "access_token": "glpat_the_pat",
                 "pat_header_name": "PRIVATE-TOKEN",
@@ -6339,7 +6692,7 @@ class TestMcpProxyPatMode:
     def test_pat_miss_is_terminal_no_forward(self):
         import auth_server.server as server_module
 
-        async def _pat_miss_vend(token, server):
+        async def _pat_miss_vend(token, server, **_kwargs):
             return {"consent_required": True, "mode": "pat"}
 
         patch_httpx, captured = _capture_upstream_headers()
@@ -6674,37 +7027,6 @@ class TestAuthorizeForwardedMcpBody:
         assert exc_info.value.status_code == 403
 
 
-class TestSessionCookieSecureDefault:
-    """Verify the session cookie Secure flag resolves fail-closed.
-
-    The callback handler computes the Secure flag as
-    ``OAUTH2_CONFIG.get("session", {}).get("secure", True) and is_https``.
-    These tests pin the two properties that matter for security: a missing
-    ``session.secure`` config key defaults to Secure (True), and the flag is
-    never emitted over plain HTTP (a browser would reject a Secure cookie set
-    on an HTTP response).
-    """
-
-    @staticmethod
-    def _resolve_cookie_secure(session_config: dict, is_https: bool) -> bool:
-        """Mirror the auth_server callback's Secure-flag resolution."""
-        cookie_secure_config = session_config.get("secure", True)
-        return cookie_secure_config and is_https
-
-    def test_missing_secure_key_defaults_to_secure_over_https(self) -> None:
-        """A config with no session.secure key must default to Secure=True."""
-        assert self._resolve_cookie_secure({}, is_https=True) is True
-
-    def test_explicit_false_disables_secure_for_dev(self) -> None:
-        """An operator can still opt out for a plain-HTTP dev stack."""
-        assert self._resolve_cookie_secure({"secure": False}, is_https=True) is False
-
-    def test_secure_never_set_over_plain_http(self) -> None:
-        """Even secure-by-default must not emit Secure over plain HTTP."""
-        assert self._resolve_cookie_secure({}, is_https=False) is False
-        assert self._resolve_cookie_secure({"secure": True}, is_https=False) is False
-
-
 class TestForwardHeadersIngressStrip:
     """Egress ingress-auth policy (issue #1266): client auth headers are ingress
     credentials, stripped on egress. Cookie is ALWAYS stripped; Authorization
@@ -6872,6 +7194,58 @@ class TestForwardHeadersProxyContextStrip:
         assert out.get("X-Forwarded-For") == "203.0.113.5"
 
 
+class TestForwardHeadersRoutingHeaderStrip:
+    """nginx's registration assertions are hop inputs, never backend headers.
+
+    Every MCP backend request now reaches the backend through /mcp-proxy, virtual
+    ones included. The virtual location sets X-Registered-Server-Path and
+    X-Registered-Route-Mode for the hop's route check, and a subrequest can also
+    inherit a client-sent X-Virtual-Original-URL or X-Resolved-Version. None of
+    them is for the backend, so the hop drops all of them.
+    """
+
+    def _forward(self, incoming, relay=False):
+        from auth_server.server import _forward_headers
+
+        return _forward_headers(incoming, relay_authorization=relay)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "X-Registered-Server-Path",
+            "X-Registered-Route-Mode",
+            "X-Resolved-Version",
+            "X-Virtual-Original-URL",
+            "X-Validate-Binding-Secret",
+            "x-virtual-original-url",
+        ],
+    )
+    def test_strips_each_routing_header(self, name):
+        out = self._forward({name: "x", "Accept": "y"})
+
+        assert name.lower() not in {k.lower() for k in out}
+        assert out.get("Accept") == "y"
+
+    def test_strips_them_for_the_builtin_relay_too(self):
+        """relay_authorization re-admits the caller's bearer only, nothing else."""
+        out = self._forward(
+            {
+                "Authorization": "Bearer t",
+                "X-Registered-Server-Path": "/airegistry-tools",
+                "X-Virtual-Original-URL": "https://gw/virtual/x?token=secret",
+            },
+            relay=True,
+        )
+
+        assert set(k.lower() for k in out) == {"authorization"}
+
+    def test_matches_the_registration_header_map(self):
+        """A header added to _NGINX_REGISTRATION_HEADERS is stripped without a second edit."""
+        from auth_server.server import _GATEWAY_ROUTING_HEADERS, _NGINX_REGISTRATION_HEADERS
+
+        assert {h.lower() for h in _NGINX_REGISTRATION_HEADERS.values()} <= _GATEWAY_ROUTING_HEADERS
+
+
 class TestForwardHeadersInternalTokenStrip:
     """The gateway-internal hop tokens must never be copied onto the egress hop.
 
@@ -6914,20 +7288,24 @@ class TestForwardHeadersInternalTokenStrip:
 
 
 class TestInternalRelayDecision:
-    """The mcp_proxy relay decision keys on the verified `server` claim (first
-    path segment), matches the hardcoded internal set exactly, and normalizes
-    case. Mirrors the inline logic in mcp_proxy (issue #1266).
+    """The mcp_proxy relay decision (issue #1266, hardened in #2060) needs the
+    verified `server` claim to be exactly the internal server (case-folded) AND
+    the verified upstream URL to be the built-in destination.
     """
 
-    def _decides_relay(self, server_claim):
-        from auth_server.server import _INTERNAL_INGRESS_RELAY_SERVERS
+    BUILTIN_URL = "http://mcpgw-server:8003/"
 
-        # Mirror mcp_proxy: registered_server = (claims.get("server") or "").lower()
-        registered_server = (server_claim or "").lower()
-        return registered_server in _INTERNAL_INGRESS_RELAY_SERVERS
+    def _decides_relay(self, server_claim, upstream_url=BUILTIN_URL):
+        from auth_server.server import _relays_ingress_auth
+
+        return _relays_ingress_auth(server_claim or "", upstream_url)
 
     def test_exact_internal_server_relays(self):
         assert self._decides_relay("airegistry-tools") is True
+
+    def test_virtual_route_mcp_endpoint_relays(self):
+        """The virtual backend hop signs the /mcp endpoint, not the base URL."""
+        assert self._decides_relay("airegistry-tools", "http://mcpgw-server:8003/mcp") is True
 
     def test_case_insensitive_match(self):
         assert self._decides_relay("AiRegistry-Tools") is True
@@ -6951,6 +7329,70 @@ class TestInternalRelayDecision:
         """A federated copy (e.g. server claim 'ai-registry' from /ai-registry/...)
         is a different first path segment and must NOT relay."""
         assert self._decides_relay("ai-registry") is False
+
+    @pytest.mark.parametrize(
+        ("upstream_url", "virtual_backend", "relayed"),
+        [
+            ("http://mcpgw-server:8003/", False, True),
+            ("http://mcpgw-server:8003/mcp", True, True),
+            ("https://elsewhere.example.com/mcp", False, False),
+        ],
+    )
+    def test_mcp_proxy_handler_applies_destination_check(
+        self,
+        upstream_url,
+        virtual_backend,
+        relayed,
+    ):
+        """Drive the real /mcp-proxy/ route: the bearer reaches the upstream only
+        when the signed destination is the built-in one (issue #2060)."""
+        import auth_server.server as server_module
+
+        upstream_resp = _build_mock_upstream_response(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            body=b'{"jsonrpc":"2.0","id":1,"result":{}}',
+        )
+        headers = _mcp_proxy_token_headers(
+            server_name="airegistry-tools",
+            upstream_url=upstream_url,
+            virtual_backend=virtual_backend,
+        )
+        headers["X-Authorization"] = "Bearer caller-token"
+
+        with (
+            _patch_httpx_async_client(upstream_resp) as client_cls,
+            _patch_scope_repo_allow_all(),
+            patch.object(server_module, "_read_mcp_filter_enabled", return_value=False),
+            patch.object(server_module.settings, "egress_auth_enabled", False),
+        ):
+            response = TestClient(server_module.app).post(
+                "/mcp-proxy/airegistry-tools/",
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                headers=headers,
+            )
+            sent = client_cls.return_value.stream.call_args.kwargs["headers"]
+
+        assert response.status_code == 200
+        sent_names = {name.lower() for name in sent}
+        assert ("x-authorization" in sent_names) is relayed
+        assert "x-internal-token" not in sent_names
+
+    @pytest.mark.parametrize(
+        "upstream_url",
+        [
+            "https://elsewhere.example.com/mcp",
+            "http://mcpgw-server:9000/",
+            "http://mcpgw-server:8003/other",
+            "http://mcpgw-server:8003/mcp?tenant=other",
+            "http://user@mcpgw-server:8003/",
+            "",
+            None,
+        ],
+    )
+    def test_repointed_destination_does_not_relay(self, upstream_url):
+        """The right name at the wrong destination never gets the caller's token."""
+        assert self._decides_relay("airegistry-tools", upstream_url) is False
 
 
 # =============================================================================
@@ -7611,6 +8053,115 @@ class TestFederationTokenRotationStrength:
             assert server_module.FEDERATION_STATIC_TOKEN_AUTH_ENABLED is True
 
 
+class TestFederationTokenAudit:
+    """Every federation-token admin call lands in the durable audit store."""
+
+    _ADMIN = "a" * 40
+    _STRONG = "f" * 40
+
+    def _call(self, headers: dict, body: object):
+        import auth_server.server as server_module
+
+        audit_logger = MagicMock()
+        audit_logger.log_event = AsyncMock()
+        client = TestClient(server_module.app)
+        with (
+            patch.object(server_module, "REGISTRY_API_TOKEN", self._ADMIN),
+            patch.object(server_module, "FEDERATION_STATIC_TOKEN", ""),
+            patch.object(server_module, "FEDERATION_STATIC_TOKEN_AUTH_ENABLED", False),
+            patch.object(server_module, "emit_audit_event") as emit,
+            patch.object(server_module, "get_audit_logger", return_value=audit_logger),
+        ):
+            response = client.post("/admin/federation-token", headers=headers, json=body)
+        assert emit.call_count == 1
+        record = emit.call_args.args[0]
+        audit_logger.log_event.assert_awaited_once_with(record)
+        return response, record
+
+    @pytest.mark.parametrize(
+        ("body", "action", "enabled"),
+        [({"new_token": "f" * 40}, "rotate", True), ({}, "revoke", False)],
+    )
+    def test_change_is_recorded_durably_without_token_material(self, body, action, enabled):
+        response, record = self._call({"Authorization": f"Bearer {self._ADMIN}"}, body)
+
+        assert response.status_code == 200
+        assert record.log_type == "registry_api_access"
+        assert record.action.operation == action
+        assert record.action.metadata["outcome"] == "success"
+        assert record.action.metadata["static_token_auth_enabled"] is enabled
+        assert record.identity.username == "registry_api_token"
+        assert record.authorization.decision == "ALLOW"
+        assert record.response.status_code == 200
+        assert self._STRONG not in record.model_dump_json()
+        assert self._ADMIN not in record.model_dump_json()
+
+    @pytest.mark.parametrize(
+        ("headers", "status", "reason"),
+        [
+            ({}, 401, "missing_bearer"),
+            ({"Authorization": "Bearer wrong"}, 403, "invalid_admin_token"),
+        ],
+    )
+    def test_denied_attempt_is_recorded(self, headers, status, reason):
+        response, record = self._call(headers, {})
+
+        assert response.status_code == status
+        assert record.identity.username == "anonymous"
+        assert record.authorization.decision == "DENY"
+        assert record.action.metadata["outcome"] == "denied"
+        assert record.action.metadata["reason"] == reason
+
+    def test_client_ip_is_the_socket_peer_not_a_caller_header(self):
+        """nginx never fronts this route, so X-Real-IP is whatever the caller sent."""
+        response, record = self._call(
+            {"X-Real-IP": "203.0.113.7", "X-Forwarded-For": "203.0.113.8"}, {}
+        )
+
+        assert response.status_code == 401
+        assert record.request.client_ip == "testclient"
+        assert "203.0.113" not in record.model_dump_json()
+
+    def test_weak_rotation_is_recorded_as_rejected(self):
+        response, record = self._call(
+            {"Authorization": f"Bearer {self._ADMIN}"}, {"new_token": "short"}
+        )
+
+        assert response.status_code == 400
+        assert record.action.operation == "rotate"
+        assert record.action.metadata["outcome"] == "rejected"
+        assert record.action.metadata["reason"] == "weak_token"
+
+    @pytest.mark.parametrize("body", [["not", "an", "object"], "text"])
+    def test_non_object_body_is_rejected_and_recorded(self, body):
+        """An authenticated caller's malformed body was an unaudited 500."""
+        response, record = self._call({"Authorization": f"Bearer {self._ADMIN}"}, body)
+
+        assert response.status_code == 400
+        assert record.action.metadata["reason"] == "invalid_body"
+
+    def test_durable_write_failure_does_not_fail_the_request(self):
+        import auth_server.server as server_module
+
+        audit_logger = MagicMock()
+        audit_logger.log_event = AsyncMock(side_effect=RuntimeError("db down"))
+        client = TestClient(server_module.app)
+        with (
+            patch.object(server_module, "REGISTRY_API_TOKEN", self._ADMIN),
+            patch.object(server_module, "FEDERATION_STATIC_TOKEN", ""),
+            patch.object(server_module, "FEDERATION_STATIC_TOKEN_AUTH_ENABLED", False),
+            patch.object(server_module, "emit_audit_event"),
+            patch.object(server_module, "get_audit_logger", return_value=audit_logger),
+        ):
+            response = client.post(
+                "/admin/federation-token",
+                headers={"Authorization": f"Bearer {self._ADMIN}"},
+                json={},
+            )
+
+        assert response.status_code == 200
+
+
 class TestEntraLogoutQueryStringGuard:
     """Entra logout must not breach the logout-URL length limit (AADSTS90015).
 
@@ -7823,7 +8374,7 @@ class TestMcpProxyEgressUnavailable:
     def test_tools_call_returns_retryable_503(self):
         import auth_server.server as server_module
 
-        async def _boom(token, server):
+        async def _boom(token, server, **_kwargs):
             raise server_module.EgressVendUnavailable("registry returned 503")
 
         with (
@@ -7860,7 +8411,7 @@ class TestMcpProxyEgressUnavailable:
 
         vend_called = {"n": 0}
 
-        async def _boom(token, server):
+        async def _boom(token, server, **_kwargs):
             vend_called["n"] += 1
             raise server_module.EgressVendUnavailable("registry returned 503")
 

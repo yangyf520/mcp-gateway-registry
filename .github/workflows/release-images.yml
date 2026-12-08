@@ -43,6 +43,10 @@ jobs:
             dockerfile: docker/Dockerfile.mcp-server
             extra_build_args: |-
               SERVER_DIR=servers/mcpgw
+          # OpenAPI MCP servers (issue #2022). Built from the repo root because the
+          # image copies the registry's SSRF guard and sync-token verifier.
+          - service: openapi-mcp
+            dockerfile: docker/Dockerfile.openapi-mcp
 
     steps:
       - name: Checkout code
@@ -57,14 +61,14 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           aws-region: us-east-1
           role-session-name: ${{ matrix.service }}-release
           role-to-assume: ${{ secrets.ECR_ROLE }}
 
       - name: Login to Amazon ECR Public
-        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
         with:
           registry-type: public
 
@@ -94,6 +98,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             BUILD_VERSION=${{ github.ref_name }}
+            APT_CACHE_EPOCH=${{ github.run_id }}-${{ github.run_attempt }}
             ${{ matrix.extra_build_args }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

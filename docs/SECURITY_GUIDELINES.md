@@ -173,6 +173,35 @@ sanitizer that isn't called) is equivalent to no check.
   Alibaba ECS `100.100.100.200` — never allowlistable); unwrap scoped,
   IPv4-mapped, NAT64, 6to4, and Teredo forms before classification; require
   http/https. Fail closed. Do not create per-call-site `_is_safe_url` variants.
+- **Relax reserved space only for IPv4, and only from an operator range.** Istio
+  auto-allocates ServiceEntry addresses from `240.240.0.0/16`, which Python
+  classifies as reserved, so an operator `SSRF_ALLOWED_CIDRS` entry may admit a
+  reserved IPv4 address inside it (#2018). Exclude limited broadcast
+  `255.255.255.255`. Never relax reserved IPv6: IPv4-compatible `::a.b.c.d`, SIIT
+  `::ffff:0:a.b.c.d` and RFC 8215 local-use NAT64 `64:ff9b:1::/48` carry an IPv4
+  address the guard does not unwrap, so a broad `::/0` entry would reach IMDS
+  (`64:ff9b:1::a9fe:a9fe`). Pass only the operator's CIDRs to this check, never
+  the exact `/32` added for a trusted hostname, and never let `allow_private`
+  stand in for it. Every process that runs the guard (registry, auth-server,
+  mcpgw) must receive the same `SSRF_ALLOWED_CIDRS` value. Feed a value like this
+  from one source per surface: in Helm, a `global.*` key the subcharts read first
+  (`.Values.global.X | default .Values.app.X`), as `secretKey` does, so a
+  per-subchart key cannot drift from it.
+- **Compare reserved env names case-insensitively.** pydantic-settings reads the
+  environment with `case_sensitive=False`, so a Helm `extraEnv` entry named
+  `ssrf_allowed_cidrs` overrides the chart-managed `SSRF_ALLOWED_CIDRS` in the
+  registry while mcpgw (`os.getenv`) ignores it. Each chart's `validateExtraEnv`
+  compares names through `<chart>.envNameKey` (trimmed, upper-cased) for the
+  reserved check. Keys inside an `extraEnvFrom` source or `app.existingSecret`
+  cannot be checked at render time: a lowercase `ssrf_allowed_cidrs` there sits
+  beside the chart's `SSRF_ALLOWED_CIDRS`, and which one pydantic keeps depends on
+  the order the kubelet writes the container's environment, which the operator
+  does not control. Never put a lowercase copy of a chart-managed name
+  in those sources. The duplicate check stays exact, because `HTTPS_PROXY` and
+  `https_proxy` are two variables and proxy setups set both. Feed a
+  security-relevant chart value through `env:`, not a chart ConfigMap read via
+  `envFrom`: a user `extraEnvFrom` source renders later and wins over `envFrom`,
+  but never over `env:`.
 - **Don't rely on the language runtime's `is_private` to cover reserved ranges —
   block them explicitly and pin the range in a test.** Ranges like CGNAT / shared
   address space (`100.64.0.0/10`, RFC 6598) are only classified private on newer
@@ -344,6 +373,23 @@ sanitizer that isn't called) is equivalent to no check.
   guarded client cannot protect — e.g. a scanner CLI) so a value that was rebound
   after registration, or that reached the connect through the override field, is
   still blocked before any credential is attached or process spawned.
+- **A pre-connection check is not a pin, and a bare client on "trusted" traffic is not a carve-out.** Three paths validated a registrant's backend URL once and then connected with something that resolved the name again: the MCP SDK connections in `registry/core/mcp_client.py` (the SDK runs on `httpx2`, so `guarded_async_client` cannot be mounted), the gateway's ordinary `mcp_proxy` hop in the auth server, which kept a bare client because "internal upstreams are private", and the nginx `proxy_pass` behind each non-egress virtual-server backend. A hostname that passes the health check on a public address and then rebinds reaches a private or metadata address, and the hop returns the response body. Re-validating when `/validate` mints the hop token does not close this, because the connect still resolves the name again. Keep the early check, because it stops a credential being built for a blocked target, but run the connection itself on a pinned transport. For an `httpx2` client use `GuardedHttpx2AsyncTransport` from `registry/utils/url_guard_httpx2.py` (same validate-resolve-pin logic as `GuardedAsyncTransport`, per request and per redirect hop). Route every MCP backend request, virtual ones included, through `/mcp-proxy`, so nginx never connects to a registrant URL itself. Pin the hop under the profile the health check uses for the same registration (`proxy_profile_for_mcp_hop`, a wrapper of `proxy_profile_for_entity_target`): `PROXY_PROFILE`, which admits a private address only through the operator allowlist, or the exact built-in profile. Do not use a profile that admits private addresses by design (`EGRESS_UPSTREAM_PROFILE` stops metadata but not a `10.x` target); that profile is only for the credential-injected hop. Then every process that builds the profile needs the same allowlist (`SSRF_ALLOWED_HOSTS`, `SSRF_ALLOWED_CIDRS`, `GATEWAY_PROXY_ALLOW_PRIVATE_TARGETS`) on every deployment surface, or an upstream passes the check in one service and fails the hop in another. Select the profile in one function per process (`_mcp_guard_profile` in the registry) so the early check and the transport cannot disagree. An SDK call with no way to inject a client or transport is a finding in its own right: pass the factory or `http_client` the SDK offers rather than leaving its default client in place.
+
+- **A built-in private identity follows the entity, not the host.** The guard admits two first-party private targets: the bundled airegistry-tools server (`mcpgw-server`) and the openapi-mcp container (issue #2022). Each is admitted only when the entity type, the registered path and the full target URL all match, and the selected profile may reach only that entity's URLs: three exact URLs for airegistry-tools, and `<container>/s/<slug>/mcp` by pattern for each OpenAPI MCP server, so a health check or tool refresh can never reach the container's `/internal/*` control API. Both hostnames stay reserved in every other profile, even when the feature is off, so an `SSRF_ALLOWED_HOSTS` entry cannot admit them for an ordinary server. Read feature flags with `is True` and URLs with `isinstance(str)`, so a partial or mocked settings object fails closed. Name the container by hostname: an IP literal is classified before the reserved-host check runs.
+- **A bridge that copies inbound headers onto outbound calls must strip them to an allowlist first.** FastMCP's OpenAPI tools copy every inbound HTTP header onto the backend request except a short exclusion list, so behind the gateway they would send the caller's identity headers, forwarding addresses and internal routing headers to a third-party API. The openapi-mcp dispatcher keeps only the MCP headers a hub needs (`content-type`, `accept`, `mcp-protocol-version`, `mcp-session-id`, `mcp-method`, `mcp-name`, `last-event-id`, `content-length`) before the library sees the request. Apply the same allowlist at the ASGI boundary of any library that forwards headers on its own.
+
+- **A record that a feature service owns must be written only through that service, and a credential vend must check the destination it would send to.** An OpenAPI MCP server (issue #2022) owns an ordinary `ServerInfo`, and the egress vend packs every caller's per-user keys into an envelope that is signed but not encrypted. The generic `POST /api/servers/edit` route let anyone with a `modify` grant change that record's `proxy_pass_url`, and the vend compared the upstream only with the current `proxy_pass_url`, so a repointed record would have received every caller's keys. The fix enforces ownership where the data is written: `check_openapi_ownership` (`registry/services/openapi_ownership.py`), called from every `server_service` write that sets a target, refuses a managed record that points anywhere but `<container>/s/<slug>/mcp`, and refuses any other record that points at the container. The generic routes return 409 for managed records, and the vend refuses unless the record still points at its own hub. Check ownership in the write path, not only in the routes you know about, and bind a vend to a destination the vend itself derives.
+- **Sign forwarded user credentials where they are vended, and verify them where they are used.** OpenAPI MCP per-user keys (issue #2022) pass through the auth server's mcp-proxy hop on their way to the openapi-mcp container. The registry vend signs them into one envelope with a key the hop never holds, valid for 60 seconds and once, bound to one server, with each key bound to its target's base URL. The container verifies all of that before using a key, and drops the header before the library that forwards headers can see it. A hop that only relays a credential should never be able to forge one, and a missing key must fail the call, never fall back to a shared credential.
+
+- **Turn off HTTP client request logging where a URL can carry a credential.** httpx and httpx2 log every request's full URL at INFO. In the openapi-mcp container a target whose shared key is a query parameter (`api_key_query`) put that key into the console and `openapi-mcp.log` on every tool call, and tool arguments sent as query parameters can hold personal data. The container now sets the `httpx` and `httpx2` loggers to WARNING at startup (`servers/openapi-mcp/logging_setup.py`), with a test that a logged request URL never reaches the file. The registry's `_QueryStringFilter` covers only the `httpx` logger in the registry process. Check every process that sends credentialed requests, and every HTTP library it uses, not only the one the filter names.
+- **Redact the credential you attached from what the backend sends back.** A REST API may echo the caller's key in its response: api.nasa.gov repeats `api_key=<key>` in the `links` URLs of its JSON, which put a per-user key into the agent's context on the first live call (issue #2022). A shared key echoed the same way would reach every caller. The openapi-mcp transport attached the credential, so it knows the exact value, and it replaces every likely echo of it (the raw value, both URL encodings, its JSON-escaped forms, and for basic auth the base64 `user:password`) with `[REDACTED]` in the response body and header values before the library sees them. Redact by exact value, never by pattern: a pattern misses a key in an unexpected field and corrupts data that only looks like one. Apply the same rule to any bridge that adds a credential to an outbound call and returns the response to a model or a user.
+
+- **A reserved hostname is not an identity.** The guard reserved the openapi-mcp container's hostname, but the same container answered on its ClusterIP or task IP, so an ordinary registration pointed at that address (on a deployment whose `SSRF_ALLOWED_CIDRS` admits it) made the gateway forward calls into another server's hub, which then spent that server's shared key (issue #2022, security review 2026-11-18). Network policy cannot help: the call comes from an allowed hop. The fix makes the backend check who routed the call. Every route that serves a slug sends a per-slug HMAC marker derived from a secret the backend shares with the registry (`admission_marker` in `registry/auth/openapi_mcp_sync.py`): the slug's own nginx location, virtual-server backend locations for it, and the registry's own probes through `admission_headers`. Every other MCP location sends the header empty, and the container refuses a missing or wrong marker before it looks up the hub. When a backend trusts its callers by network position, give it a check of its own that only the right routes can pass.
+- **A pooled HTTP client shared by many callers must not keep cookies.** Each openapi-mcp target had one long-lived client, and its cookie jar stored a backend's `Set-Cookie` from one user's call and sent it on the next user's call, beside that user's own key (issue #2022, security review 2026-11-18). A backend that prefers the session cookie then answers as the first user. Give the client a jar that stores nothing (`url_guard.NoStoreCookieJar`) and drop `Set-Cookie` in the transport. Never clear a shared jar between calls instead: two concurrent calls race on it.
+- **Check the final outbound URL against the approved base, not only the configured one.** A credential bound to a base URL was compared with the target's configured base, while the request URL came from a spec path. A path such as `/../../other/collect`, or its percent-encoded form, which httpx2 does not resolve, sent the key to another path on the same origin. Refuse dot segments and backslashes in spec paths at admission, and in the transport refuse any URL whose origin differs from the base or whose path leaves the base path, before a credential is attached. Compare on a segment boundary, so `/v10` is not inside `/v1`. Require HTTPS for a credentialed call unless the operator allowlisted the host by name or IP literal.
+- **Refuse a compressed response before reading it when a size cap matters.** httpx decodes a gzip chunk in full before `aiter_bytes()` yields it, so a body of 8 KB became an 8 MB allocation before the 2 MiB cap could see it. Asking for `Accept-Encoding: identity` is not enough, because a server may ignore it: also refuse any `Content-Encoding` other than identity, before the first read. The spec fetch and the openapi-mcp transport both do this; `registry/health/service.py`'s discover reader still has the pattern.
+- **A service that keeps a mirrored record in step must write only the fields it owns.** The OpenAPI MCP service read the whole `ServerInfo`, merged its own fields and wrote the snapshot back. An admin's disable or tool block that landed between the read and the write was undone. Use `server_service.update_server(..., updated_fields=[...])`, and treat a `False` return as a failed write.
+- **Refuse external references in an admitted document; do not rely on a library to ignore them.** An OpenAPI spec can carry `$ref` values that name a URL or a local file. FastMCP and openapi-core refuse them today (probed 2026-11-14: no request was made at conversion, listing or call), but that is library behavior a later version could change into an unguarded fetch or a file read. The registry's spec checks therefore refuse every `$ref` that is not a local `#/...` pointer before the spec is stored or converted, with a test that does not depend on the library. Apply the same rule to any document format with includes or references (JSON Schema, YAML includes, XML entities).
 
 ## Injection (nginx config generation, NoSQL/regex)
 
@@ -370,9 +416,30 @@ sanitizer that isn't called) is equivalent to no check.
   return the handler's error shape, do not raise. Query parameters are lower risk
   (they don't traverse the path), but still reject absolute (`/`-leading) and
   `..`-containing values as defense-in-depth.
+- **Neutralize spreadsheet formulas in every CSV export, including CSV the browser builds.** Audit records and registry data hold caller-authored strings (request paths, usernames, upstream error text). A cell that starts with `=`, `+`, `-`, `@`, tab or CR, also after leading whitespace, runs as a formula when an admin opens the file in Excel, Calc or Sheets (`=HYPERLINK` exfiltration, DDE prompts). The server export applies `_csv_safe` in `registry/audit/routes.py`; a client-side export (AG Grid `exportDataAsCsv`) bypasses it and must apply `frontend/src/utils/csvSafe.ts` through `processCellCallback`. AG Grid's default CSV output does not neutralize anything. Keep the two implementations' prefix rules identical.
 
 ## Authorization & ownership
 
+- **A grant that widens what a user can SEE must stay off every path that lets
+  them USE or CHANGE something.** `view_all` (issue #2099) lets a read-only admin
+  skip per-asset visibility, and it is checked only on read paths, through
+  `can_skip_read_visibility` / `can_view_all` / `user_can_discover_asset`, each
+  read site named explicitly. It must never be added to a helper that also serves
+  writes or token binding. Two such helpers exist: `user_has_asset_permission`
+  (several routes pass it a variable `action`) and the `accessible_*` lists, which
+  token binding (`registry/auth/resource_binding.py`) reads.
+  Teaching either about `view_all` would let a holder bind tokens to, or act on,
+  assets they can only look at. Where one helper serves reads and writes, split it
+  (`_filter_agents_for_read` / `_filter_agents_by_access`) or give it an opt-in
+  flag that defaults to off (`honor_view_all=False`), so a new write caller cannot
+  inherit the bypass. Redaction keys on `is_admin`, never on the read bypass.
+  "GET" is not the same as "read": a GET that returns decrypted credentials
+  (`connect-config`), sends a stored credential upstream (a live tool-list fetch,
+  skill content), or writes state (skill health and drift) stays on the old rule,
+  and a holder gets the stored copy or nothing. The shared visibility helpers take
+  `honor_view_all` defaulting to False, and each read caller opts in by name.
+  The tool access listing (`GET /api/tool-access`, issue #2102) is one such named
+  read site: `view_all` there shows group names and grants nothing.
 - **Deny by default; never treat a broad or execute scope as admin.** A helper
   meant for "can edit my own resource" must not gate admin-only operations.
   Require explicit `is_admin` or a named admin group/scope from centralized
@@ -513,6 +580,7 @@ sanitizer that isn't called) is equivalent to no check.
   resource in the tenant, is then accepted (confused deputy). Enforce audience
   against a config-driven allowlist with `verify_aud=True`; fail closed (reject)
   when the allowlist is unconfigured rather than accepting any audience.
+- **A request header never selects how the request is authenticated.** `/validate` had a fallback, for a provider without `validate_token`, that checked the bearer against the Cognito user pool and app client named by the request's own `X-User-Pool-Id` and `X-Client-Id` headers (and `X-Region`), and nginx forwarded the client's values for all three. A caller could then name a pool it controls, sign a token there, and have it verified against that pool. The branch never ran only because every provider implements `validate_token`. Everything that decides how a credential is verified (provider, issuer, pool, client, JWKS, algorithm, audience) comes from server configuration; a request may carry the credential, never the parameters that verify it. Remove such a branch rather than guard it, fail closed when the configured provider cannot validate, and blank those headers at every nginx location that proxies to `/validate` so an older auth server cannot read them either. Sweep for request headers, query parameters or body fields that reach a validator's constructor or `get_auth_provider`.
 - **Never auto-grant groups/roles/admin from a code-shipped mapping.** A
   hardcoded `client_id → [groups]` (or default-admin) table in an M2M/SSO sync
   path silently confers privilege. Drive the mapping from config, fail closed to
@@ -597,10 +665,27 @@ sanitizer that isn't called) is equivalent to no check.
   response status and marker, never from an inbound client header.
 - **Protect the admin population from lockout and self-harm.** Admin user-mgmt
   must refuse self-deletion, refuse removing/demoting the LAST admin (count
-  remaining admins first, fail closed if the population can't be enumerated), and
-  emit a distinct audit event on any admin-tier grant. Derive "who is admin" from
-  the SAME privileged-scope rule the request-time check uses, not a separate
-  notion.
+  remaining admins first, fail closed if the population can't be enumerated),
+  and emit a distinct audit event on any admin-tier grant, on every route that
+  sets a principal's groups (users, all M2M routes, user-group records), through
+  the shared `registry/api/_admin_grant_audit.py`. Derive "who is admin" from
+  the SAME rule the request-time check uses (`_user_is_admin`), not the broader
+  privileged-write predicate and not a separate notion. Guard EVERY route that
+  can remove admin status: user delete and group update, M2M client delete and
+  group/enabled PATCH (generic, Okta and Auth0), user-group fallback-store PATCH
+  and DELETE, and every scope write that can drop an admin-conferring
+  `ui_permissions` grant or mapping: PATCH, delete (both routes, `force`
+  included), and create and import, which upsert over an existing scope.
+  Deleting the IdP group too removes its name from every member, so count it as
+  dropped from other scopes' mappings. Fail closed when the scope catalogue
+  shows no admin-conferring scope at all: the repository returns `{}` on a read
+  error, and an empty "before" set makes every change look harmless. A PATCH
+  over a whole-document replace must re-read and carry forward every omitted
+  field, or a description-only edit wipes the grants. A sink guard on that
+  replace must then accept a carried-forward value the document already holds
+  (compare it to the stored rule, never just its name), or every partial edit of
+  such a document fails. Count every group source the auth server reads
+  (`idp_m2m_clients`, `idp_user_groups`) and skip disabled records.
 - **A config/secrets export must be deny-by-default for sensitive values.** An
   admin "export configuration" endpoint that can emit secrets (SECRET_KEY, IdP
   client secrets, DB passwords, API keys) concentrates the whole system's
@@ -667,6 +752,27 @@ sanitizer that isn't called) is equivalent to no check.
   NOT a valid "hardening" here — CSRF is defended separately by the CSRF token,
   not by `SameSite=Strict`. Leave a comment at the `set_cookie` site so a future
   reader does not "tighten" it and break login.
+- **A session cookie without the `__Host-` prefix can be tossed from a sibling
+  subdomain.** Any other host under the parent domain can set a cookie with the
+  session cookie's name. Beside the real one, the browser sends both, in an
+  order the tossing host controls, and two readers that pick differently act as
+  two sessions on one request. Refuse a duplicated session cookie in every
+  reader of both services through one parser that matches the exact name, and
+  make a read that bypasses it fail closed. A tossed cookie with the real
+  cookie's Domain and Path replaces it instead, putting the browser in the
+  attacker's session: only the `__Host-` prefix stops that, so turn it on
+  wherever the deployment needs no shared cookie domain. Never record the
+  `Cookie` header, including through OpenTelemetry header capture ([Cookie
+  Security Design](design/cookie-security-design.md#duplicate-session-cookies)).
+- **Renaming or rescoping a credential cookie leaves the old copy live.** Turning
+  on the `__Host-` prefix renamed the session cookie, but the old one, still on
+  the parent `Domain`, kept reaching every sibling host until it expired, and its
+  value was a signed id for a session that stayed live. The value alone was
+  enough: replayed under the new name, it passed the signature check. When a
+  change renames or narrows a credential cookie, bind the signature to the
+  cookie's name (`session_cookie_signing_salt`), so a value signed for one name
+  fails under another, and tell operators to end the old sessions on the server
+  ([Cookie Security Design](design/cookie-security-design.md#session-cookie-host-prefix)).
 - **Bind the OAuth2/OIDC authorization-code flow to the specific login.** A valid
   signature is necessary but not sufficient — a correctly-signed id_token minted
   for a different login can be replayed/injected. Send a per-login `nonce` on the
@@ -680,6 +786,35 @@ sanitizer that isn't called) is equivalent to no check.
   handler exchanges the code inline, a `state` comparison that runs later in the
   calling flow is dead code; gate the exchange itself and fail closed when
   `state` is missing/absent/mismatched or no authorization request is in flight.
+- **Bind an OAuth consent to the browser that started it, and burn its state on
+  every exit.** A check that the finishing browser is signed in as the state's
+  principal does not stop account injection: whoever holds a state bound to user
+  V (an agent with V's bearer, V's browser history) finishes the provider step
+  with their own account and sends V's browser to the callback, and V's vault
+  then holds that account. PKCE does not help, because the verifier rides in the
+  state. Set a per-consent HttpOnly, `SameSite=Lax` cookie where the consent
+  starts, put its hash in the state, and refuse the callback before the code
+  exchange unless the browser presents the matching cookie. Name the cookie per
+  consent so parallel tabs all complete, and start a consent only for the
+  browser's own session cookie: a bearer skips CSRF and would get the state
+  together with its secret. A refusal that leaves the nonce live leaves a usable
+  `?code=...&state=...` in the refusing browser's history, which the minting
+  user's own browser can later complete, so consume the nonce once, right after
+  the state decodes and before the `code` check (RFC 9700 section 4.7, RFC 6749
+  section 10.12; `EgressAuthService.begin_callback`,
+  `registry/egress_auth/browser_binding.py`, `browser_session_context` in
+  `registry/auth/dependencies.py`).
+- **A reserved key prefix is a namespace only if no input can carry it.**
+  Prefixing username-fallback vault keys with `name:` keeps them apart from
+  account ids only while no account id starts with `name:`. A provider whose
+  `subject_claim` names a user-chosen value can return one, and that user then
+  reads the fallback user's bucket. Refuse the prefix wherever an outside value
+  becomes a key: the login (`_require_login_subject`), an IdP bearer's account
+  id (`_canonical_egress_user`) and a mint request that names no session
+  (`_reconcile_context_against_session`), all through one predicate
+  (`is_fallback_shaped` in `registry/egress_auth/fallback_key.py`). Exempt only
+  values the gateway wrote: a session's stored key, and the `egress_user` the
+  session-backed mint stamps on a `self_signed` token.
 - **Cross-resource permission confusion: one entity type's access grant must
   never gate a different entity type.** A skill-listing fast-path keyed on
   `accessible_agents` (an agent grant) let a broad agent grant expose private
@@ -833,7 +968,10 @@ sanitizer that isn't called) is equivalent to no check.
   authorization path. Apply it in every provider, including the self-signed and
   userinfo paths, because a validator that one reading skips is the reading an
   attacker uses.
-- **A relaxed check for a name the gateway invents is safe only if the gateway answers that name on every path and never forwards it.** Issue #1860 added a synthetic `connect_mcpgw_<server>` tool that `tools/list` returns before egress consent. It is authorized like `tools/list`, so a user with access to the server can call it without a grant for that tool. If the gateway answered it only while consent was pending and forwarded it afterwards, a backend tool with the same name would run with the user's vaulted credential under the weaker check. The rule has three parts. Answer the invented name at the gateway in every state: `_connect_tool_local_result` in `auth_server/server.py` covers the connected, OBO and non-egress cases. Match on the one exact name derived for the server. Grant the relaxed check only on routes where every request reaches the answering hop: direct routes, which nginx always sends to `/mcp-proxy` (pinned by `test_direct_route_location_only_proxies_to_mcp_proxy`). Virtual routes get no exemption, because nginx proxies their non-egress backends straight to the backend. A hop token that lacks the route claim gets none either.
+- Validate a primary authorization claim before using its emptiness to select a fallback. Falsy malformed values such as
+  `{}`, `""`, `false` and `0` must not skip validation and acquire permissions or roles from another claim. Test bearer
+  and login readers together; preserve only the documented absent/null/empty-array fallback.
+- **A relaxed check for a name the gateway invents is safe only if the gateway answers that name on every path and never forwards it.** Issue #1860 added a synthetic `connect_mcpgw_<server>` tool that `tools/list` returns before egress consent. It is authorized like `tools/list`, so a user with access to the server can call it without a grant for that tool. If the gateway answered it only while consent was pending and forwarded it afterwards, a backend tool with the same name would run with the user's vaulted credential under the weaker check. The rule has three parts. Answer the invented name at the gateway in every state: `_connect_tool_local_result` in `auth_server/server.py` covers the connected, OBO and non-egress cases. Match on the one exact name derived for the server. Grant the relaxed check only on routes where every request reaches the answering hop: direct routes, which nginx always sends to `/mcp-proxy` (pinned by `test_direct_route_location_only_proxies_to_mcp_proxy`). Virtual routes get no exemption. Their backend locations now also go through `/mcp-proxy`, but a virtual tool name is the aggregate's alias rather than the backend's, so nothing guarantees the exact name match the relaxation depends on. A hop token that lacks the route claim gets none either.
 - **A cache in front of a token exchange must re-establish what the exchange checked.** Without the cache, the IdP
   verifies the subject token on every exchange, so the gateway never needed to: on a cookie-authenticated
   request `/validate` verifies the cookie and never the bearer header, and the OBO hop compared only the
@@ -845,6 +983,23 @@ sanitizer that isn't called) is equivalent to no check.
   reuse window (`EGRESS_OBO_CACHE_MAX_TTL_SECONDS`). A data-plane service that starts caching credentials also gets the
   narrowest store access that works: an in-process handle clamped to its own namespace, plus a backend policy scoped to
   that namespace's path, created only when the feature is on.
+- **Key per-user secrets on the IdP's immutable account id, derived the same way
+  on every path.** The egress vault keyed Cognito browser sessions on the Cognito
+  username, which Cognito frees for reuse when the user is deleted, so a new user
+  created under the old name inherited the old user's vaulted provider tokens. A
+  raw Okta access token keyed on its `sub`, the user's editable login, while the
+  browser session keyed on the immutable user id; moving a login to another user
+  moved the connections with it. Key a stored secret on the value the IdP never
+  reassigns (`sub` for most OIDC providers, `uid` on an Okta access token), and
+  give each path one named function: the login computes and stores a session's
+  key (`_login_vault_user_id`), every session reader takes it from there
+  (`session_vault_user_id`), a bearer's comes from `_canonical_egress_user`, and
+  the registry routes and the vend address the vault through `vault_principal`.
+  Refuse an OIDC login that yields no such id, since a fallback to a name
+  reopens the hole. Test the
+  derivation as properties over generated accounts: two accounts with distinct
+  ids never share a key even when every other claim matches, one account keeps
+  its key when its profile changes, and every path agrees.
 
 ## Identity-provider self-registration (DCR)
 
@@ -893,6 +1048,56 @@ surface.
   document's grants. Creating an IdP client scope named after an admin scope
   document is therefore equivalent to creating a requestable admin credential,
   which is how the two slash-free names above came to matter.
+- Enforce effective scopes at every registration path, including CIMD, inherited realm defaults, historical assignments
+  and refresh. Keycloak's DCR allowlist checks submitted fields and exempts existing assignments; its CIMD persistence
+  does not run DCR registration policies. A vendor-selected scope must never become a gateway grant through empty-group
+  fallback. Preserve trusted operator machine scopes through explicit client ownership, not registrant-controlled
+  metadata.
+- Verify native policy behavior with an issued token, not only HTTP success and configuration readback. Keycloak accepts
+  the unsupported scope type `any`, then its condition never matches; the supported enum is `Any`. Preserve exact
+  provider enum values and test an actual denied grant alongside the valid login/refresh path.
+- Reject server-side destination URLs from OIDC DCR at creation and update: request objects, JWKS, sector identifiers,
+  backchannel logout, and the CIBA client notification endpoint. Keep the CIBA endpoint blocked even when the feature is disabled so a later feature toggle cannot activate a stored destination. Callback host checks omit these fields. On Keycloak 26.8.2, `secure-client-uris-pattern` rejects
+  CIMD REGISTER/UPDATE context types even when metadata omits the URLs. The official-image deployment must keep DCR and
+  CIMD mutually exclusive. During DCR-to-CIMD switching, close DCR and deny CIMD before removing the DCR URI guard;
+  restore CIMD only after metadata policy readback. During CIMD-to-DCR switching, deny and disable CIMD clients before
+  installing the DCR guard and reopening DCR. Preserve disabled records for review; do not re-enable them on a switch
+  back. Recheck native executor behavior on image upgrades.
+- A stored URL is not proof of a Keycloak server fetch. Probe each URL family with a harmless internal target and
+  observe Keycloak's request: sector identifiers fetch during registration, while JWKS fetches during signed client
+  assertion validation. Frontchannel logout and post-logout redirects go to the browser; logo, policy, and terms links
+  are displayed to users. Review these for unsafe browser navigation separately. Without an egress policy, a native
+  CIMD-only deployment retains its documented outbound risk.
+- Do not infer Keycloak service-account identity from `azp`, which user tokens also carry. Machine group enrichment from `idp_m2m_clients` runs only for a verified service-account token: the `client_id` claim equals `azp`, no `sid` is present, and `preferred_username` is `service-account-<azp>`. Any other Keycloak token relies on its signed group claims.
+- Install and retain runtime deny before removing metadata enforcement or starting a disable sweep. Removing a CIMD
+  metadata policy leaves saved clients usable through ordinary login and refresh. The native deny policy must cover
+  saved and late-arriving clients at authorization, code exchange and refresh, including cleanup failures and CIMD-off.
+  Review and acknowledge existing enabled targets before disabling them. Run CIMD cleanup independently of DCR and
+  keep-lists, preserve unrelated policies, and never revive a disabled client without administrator review. The gateway
+  can accept already issued JWT access tokens until expiry.
+- Deny all CIMD during lifecycle changes. Restore exact-host allowance only after verifying the metadata profile and
+  policy; allowing surviving hosts before that check can bypass metadata enforcement after a failed enable. Failed
+  setup must leave CIMD denied until a full setup run succeeds. `--reconcile-registration` alone must retain denial.
+  This maintenance denial also closes DCR while switching modes; the setup may reopen only the selected registration path after its guards are ready.
+- Scope runtime denial to OAuth events so administrators can still inspect and disable clients. Keycloak's attribute condition also matches Admin API views; combine it with a grant-type condition in STRICT mode, which skips administrative events. Verify a direct Admin API read under denial alongside rejected code and refresh grants.
+- A client-controlled cache-expiry attribute cannot prove registration provenance. Native Keycloak DCR can write
+  `cimd.cache.expiry.time.in.sec` and choose a vendor-shaped client ID, causing CIMD to skip metadata fetching.
+  Disable unrestricted native DCR and retain OIDC DCR. CIMD has never been enabled in these deployments; first enable
+  must refuse unexpected persisted cache-marked records for administrator review without deleting them or recording a
+  migration receipt. Runtime detection depends on the pinned official Keycloak 26.8.2 source generating
+  `display.on.consent.screen` and `consent.screen.text`, which vendor metadata cannot control. Reassess that contract
+  before changing the image. Require exact vendor hosts and refuse wildcards so runtime trust matches metadata trust.
+- Enforce S256 on the authorization server for public code flows, rather than relying on clients to send it. A
+  metadata-fetch policy runs at pre-authorization and does not by itself enforce PKCE on the authorization and token
+  events. Test missing/plain challenges and missing verifiers, plus normal registration and refresh.
+- Separate loopback callback permission from server-side fetching. CIMD validates `jwks_uri` against the same host list
+  as callbacks, and Keycloak also fetches sector identifiers, request objects and logout URLs later. Apply the public
+  HTTPS transport at connection time to every fetched URL, with redirects disabled; a check of the initial metadata
+  client ID does not secure these later requests.
+- Known accepted exception for native Keycloak 26.8.2 CIMD: the official image has no setting that separates loopback
+  callbacks from JWKS fetch destinations or pins public DNS results for later client URL fetches. CIMD remains opt-in
+  with this risk documented in `docs/keycloak-mcp-clients.md`; do not claim that native host filtering closes it. Custom
+  Java/image builds are outside this deployment model. Reassess this exception when upstream adds the missing controls.
 
 ## Frontend (React) URL / href handling
 
@@ -906,8 +1111,22 @@ surface.
   `react/jsx-no-script-url` lint rule so regressions are caught. (Server-side
   template `innerHTML`/inline-`onclick` is a separate sink — guard it too.)
 
+## Files served from, or unpacked into, a configurable folder
+
+- **Check and read a served file through one descriptor.** Resolving a path, checking it, and then handing the path to `FileResponse` leaves a window in which a writer can swap the file or a parent directory for a symlink to anything the process can read, such as `/proc/self/environ`. Open the final component with `O_NOFOLLOW | O_NONBLOCK`, `fstat` the descriptor, read from it, then resolve the name again and require the same `(st_dev, st_ino)` inside the folder. `read_branding_file` in `registry/utils/branding_files.py` is the worked example; it still follows Kubernetes ConfigMap `..data` symlinks because they resolve inside the folder.
+- **Bound everything an archive makes you do, not just the files you keep.** Count every tar header, including entries you skip (archive root, macOS `._*` metadata), and cap the decoded input and the decompressed stream before `tarfile` parses a header: a gzip bomb or a huge pax or long-name record is otherwise read in full. Log skipped entries as one count, not one line each. Never use `extractall`; write accepted regular files yourself with `O_EXCL | O_NOFOLLOW`. `registry/utils/branding_writer.py` is the worked example.
+
 ## Deployment surface & insecure-by-default config
 
+- Database image migrations require explicit bootstrap intent and a verified snapshot of a stopped source. Database reachability and `PG_VERSION` do not establish restore completion. Commit the restore receipt with the restored data before admitting traffic, retain interrupted data, and refuse a changed intent until an operator resolves the interruption.
+- For a reused PVC on SELinux nodes, allow kubelet to relabel the volume and enforce read-only access at the consuming container's volume mount. Setting the PVC source itself read-only can preserve another pod's security label and deny access despite correct Unix permissions. Verify both checksum stability and read-only container access after transfer.
+- Recheck retained database-directory permissions after a Kubernetes volume mount. `fsGroup` may add group-write bits that PostgreSQL rejects. Narrow only the owned, non-symlink data directory before startup; never use recursive permissive chmod or weaken the database's ownership checks.
+- Treat configured database and role names as data at every boundary. Validate their supported format before initialization, preserve their exact spelling, pass them through quoted environment arguments, and use identifier-aware SQL formatting. A successful bootstrap receipt does not authorize changing the database identity on retained storage; verify the configured owner and role before startup. Migration overlays must not override an operator's chosen names with example defaults.
+- Verify initializer authentication without a terminal on the shipped image. A piped password does not prove that a CLI reads stdin. Run administrator reconciliation separately from server readiness so stale bootstrap credentials cannot restart healthy pods.
+- Pin the IdP's public URL across server hostname settings, nginx headers and issuer validation. Keep internal signing-key transport separate from public issuer identity, and exercise HTTP/HTTPS listeners and path-prefixed deployments together.
+- Change the signed claim name when changing authorization-claim semantics. New Keycloak full paths use `mcpgw_group_paths`; readers select it by presence and normalize exactly one slash, while old `groups` strings keep their meaning. Never normalize an old flat token as a new path token: a literal `/registry-admins` name would become privileged. Empty or malformed new claims must not fall back to legacy data. Check all mapper writers and inherited claim emitters, and refuse colliding group paths before conversion.
+- Verify realm-policy provider support before writing configuration and read back required controls. Apply DCR scope, protocol-mapper and privileged-default-role limits to anonymous and authenticated registration. A DCR-off sweep disables unlisted clients by default; use an exact-ID keep-list and set the acknowledgement to false to stop for review; invalidate non-built-in registration tokens and document that existing access tokens survive until expiry.
+- Keep CIMD metadata client-ID hosts separate from callback hosts. Require public HTTPS fetches for metadata, JWKS and subsequent client URLs; loopback callback entries never authorize a server-side fetch. Enable the server feature and realm policy separately. On disable or vendor withdrawal, revoke persisted clients before removing the gateway-owned CIMD policy/profile, while preserving unrelated policy configuration.
 - **Publish sensitive ports on loopback, not `0.0.0.0`.** In compose/dev stacks,
   bind datastores, vaults, IdP admin ports, and backend services to `127.0.0.1:`;
   only the intended front door (nginx 80/443) listens on all interfaces.
@@ -933,6 +1152,7 @@ surface.
   trivially dodged by a case-mutated copy (`Change-Me-...`).
 - **No secrets as Docker build `ARG`s** — they persist in image history. Inject at
   runtime.
+- **A credential reaches a container through a secret reference, never as a plain environment value.** A plain value is stored in the workload definition, which far more principals can read than the secret itself. On ECS, an `environment` entry sits in the task definition, readable by anyone with `ecs:DescribeTaskDefinition`; use `secrets` with `valueFrom` pointing at Secrets Manager or an SSM `SecureString`, so the task definition holds only the ARN. On Kubernetes, use `valueFrom.secretKeyRef`, never `value:`, because the Deployment spec is readable more widely than Secrets. In CDK, a value written into a template's `SecretString` or container env is also readable through `cloudformation:GetTemplate`. An empty optional credential injects nothing, rather than an empty secret. To audit a surface, list every variable marked `sensitive` (Terraform) or every secret-like value (Helm) and confirm none feeds a plain env entry: #2069 found 14 that did in Terraform.
 - **Don't bind-mount broad credential dirs** (e.g. `~/.aws`) into a
   network-facing container by default; mount the single needed file or use a
   scoped role.
@@ -1003,7 +1223,11 @@ surface.
   the shared `get_client_ip()` (`registry/utils/request_utils.py`): prefer nginx's
   `X-Real-IP`, else the `TRUSTED_PROXY_HOPS`-th entry counted from the RIGHT (the
   hop a trusted proxy appended), else the direct socket peer; validate every
-  candidate as a well-formed IP and fail toward the peer. Separately, the ASGI
+  candidate as a well-formed IP and fail toward the peer. `X-Real-IP` is
+  trustworthy only because nginx overwrites it: on a route nginx never proxies
+  (the auth server's `POST /admin/federation-token`, reached directly on its
+  own port) it holds whatever the caller sent, so attribute those calls by the
+  socket peer (`request.client.host`) instead. Separately, the ASGI
   server's own forwarded-header trust must be scoped to the actual upstream:
   launch uvicorn with `--forwarded-allow-ips` set to the real peer (loopback
   `127.0.0.1,::1` when nginx sits in the same pod/container), **never `*`**. With
@@ -1068,10 +1292,12 @@ the drift between copies is the hole.
   live in `registry/utils/url_guard.py`; URL identity uses
   `normalize_url_identity()`, and safe URL logging uses
   `registry.common.log_redaction.redact_url()`. Pick the profile:
-  `SKILL_PROFILE` (skill/doc fetches), `PROXY_PROFILE` (server/agent targets),
+  `SKILL_PROFILE` (skill/doc fetches), `PROXY_PROFILE` (server/agent targets,
+  including the auth server's MCP proxy hop via `proxy_profile_for_mcp_hop`),
   `FEDERATION_PROFILE` (credentialed federation), or the HTTPS-only empty-
   allowlist `CREDENTIALED_OAUTH_PROFILE` (client-secret/refresh/assertion token
-  endpoints). Validate at
+  endpoints). An `httpx2` client (the MCP SDK) takes `GuardedHttpx2AsyncTransport`
+  from `registry/utils/url_guard_httpx2.py`. Validate at
   registration with `validate_proxy_pass_url()` / `validate_agent_url()` /
   `validate_server_path()`; reject nginx metacharacters with
   `contains_nginx_metacharacters()`. Internal targets are opt-in via
@@ -1092,11 +1318,16 @@ the drift between copies is the hole.
   `@router.(post|put|patch|delete)` handler that depends on the session-cookie
   auth dependency — `enhanced_auth` AND `nginx_proxied_auth`, which falls back to
   the cookie — and mutates state) and close every gap. `verify_csrf_token_flexible`
-  correctly NO-OPS for non-cookie (Bearer/CLI) callers, so it is safe to add to a
-  route even if some callers are non-browser. It reads the token from the
-  `X-CSRF-Token` header OR a `csrf_token` form field, so a JSON-body route works
-  fine via the header. Skip only routes authed purely by `validate_internal_auth`
-  / internal-token (not browser/cookie surfaces).
+  correctly NO-OPS for a caller with no session cookie at all (Bearer/CLI), so it
+  is safe to add to a route even if some callers are non-browser. A request that
+  carries the session cookie, even a duplicated one or one that does not
+  resolve, gets a 403 unless it presents the token of the session it resolves
+  to: skipping CSRF because the registry could not read a session rests on
+  `/validate` agreeing, and a transient store error breaks that. It reads the
+  token from the `X-CSRF-Token` header OR a `csrf_token` form field, so a
+  JSON-body route works fine via the header. Skip only routes authed purely by
+  `validate_internal_auth` / internal-token (not browser/cookie surfaces).
+- **Cookie-authenticated proxy requests → `registry/common/request_origin.py`.** A browser attaches the session cookie to a request any site makes, and an MCP client cannot send a CSRF token. So every MCP, virtual, agent and proxy request authenticated by the cookie goes through `origin_refusal()` at `/validate` (`_refuse_cross_origin_cookie_request` in `auth_server/server.py`), before any scope check or token mint. Trusted origins come only from configuration (`AUTH_SERVER_EXTERNAL_URL`, `REGISTRY_URL`), never from `Host` or `X-Forwarded-*`. A missing `Origin` passes only on GET/HEAD/OPTIONS; `null`, malformed and foreign values always fail. Parse an origin with `normalize_origin()`, the same parser the CORS allowlist uses (#1996).
 - **Internal service-to-service auth → `registry/auth/internal.py`.**
   `generate_internal_token()` to mint, `validate_internal_auth` /
   `validate_internal_session_secret` as the route dependency. Internal tokens are
@@ -1142,6 +1373,8 @@ the drift between copies is the hole.
   `MCP_SCANNER_LLM_API_KEY`) or stdin. When an unavoidable third-party tool only
   accepts the secret on argv, keep it off every hop you control and record the
   external constraint as a scoped residual (see FOLLOWUPS F-19/F-20).
+- **CSV export → neutralize formulas with the shared helper.** Server: `_csv_safe` in `registry/audit/routes.py`. Browser: `csvSafe` / `processCsvCell` in `frontend/src/utils/csvSafe.ts`, passed as AG Grid's `processCellCallback`.
+- **Serving a file from an operator-supplied folder → `read_branding_file` pattern** in `registry/utils/branding_files.py` (single descriptor, `O_NOFOLLOW`, post-open inode check). Do not return a path for `FileResponse` to open later.
 
 When you add a NEW canonical helper, list it here so the next agent reaches for
 it instead of rebuilding it.

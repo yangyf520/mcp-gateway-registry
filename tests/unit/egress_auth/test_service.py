@@ -7,11 +7,15 @@ account-swap).
 """
 
 import pytest
+from hypothesis import assume, given, settings
+from hypothesis import strategies as st
 
 from registry.egress_auth import oauth_engine, service, state_codec
+from registry.egress_auth.browser_binding import new_browser_binding
 from registry.egress_auth.schemas import StoredToken
 from registry.egress_auth.service import (
     EgressAuthService,
+    VaultPrincipal,
     canonical_auth_method,
     is_per_user_auth_method,
 )
@@ -59,6 +63,10 @@ BOUND_DD = "https://mcp.example.net"
 # The server records consent snapshots its approved destinations from.
 SERVER = {"proxy_pass_url": BOUND}
 SERVER_DD = {"proxy_pass_url": BOUND_DD}
+
+# The consent cookie of the one browser these orchestration tests run in: every
+# consent is started and completed there.
+_BROWSER = new_browser_binding()
 
 
 @pytest.fixture(autouse=True)
@@ -114,6 +122,34 @@ def _stub_exchange(monkeypatch, **token_over):
     monkeypatch.setattr(oauth_engine, "_post_token", fake_post)
 
 
+async def _run_callback(
+    svc: EgressAuthService,
+    code: str,
+    state_blob: str,
+    egress_oauth: dict,
+    current_user_id: str,
+    current_auth_method: str,
+    *,
+    browser_secret: str | None,
+    response_issuer: str | None = None,
+):
+    """Complete a consent callback the way the route does.
+
+    The route decodes the state once, consumes it with ``begin_callback``, then
+    completes it with ``handle_callback`` for the browser's live principal.
+    """
+    state = state_codec.decode_state(state_blob)
+    await svc.begin_callback(state)
+    return await svc.handle_callback(
+        code,
+        state,
+        egress_oauth,
+        VaultPrincipal(current_auth_method, current_user_id),
+        browser_secret=browser_secret,
+        response_issuer=response_issuer,
+    )
+
+
 @pytest.mark.unit
 class TestCanonicalAuthMethod:
     def test_cookie_path_maps_to_oauth2(self):
@@ -140,6 +176,36 @@ class TestCanonicalAuthMethod:
         # is_per_user_auth_method() still rejects them at vend time.
         assert canonical_auth_method({"method": method}) == method
 
+    def test_self_signed_folds_its_own_auth_method_claim(self):
+        # A self-signed JWT (UI 'generate token', or the egress OAuth-facade
+        # /token mint) reports method='self_signed' (the FORMAT) and carries the
+        # principal's method as its own verified claim. The vault keys on the
+        # principal method, so a user who consents through a cookie session
+        # (bucket 'oauth2') vends with a minted token from the same bucket.
+        vr = {"method": "self_signed", "data": {"auth_method": "oauth2"}}
+        assert canonical_auth_method(vr) == "oauth2"
+
+    def test_self_signed_token_minted_for_a_static_key_stays_non_per_user(self):
+        # /internal/tokens also mints for network-trusted callers (a
+        # REGISTRY_API_TOKEN key) and stamps that method; folding the format
+        # into oauth2 would hand the static key a per-user bucket.
+        vr = {"method": "self_signed", "data": {"auth_method": "network-trusted"}}
+        assert canonical_auth_method(vr) == "network-trusted"
+
+    @pytest.mark.parametrize(
+        "data",
+        [None, {}, {"auth_method": None}, {"auth_method": 7}, {"auth_method": "self_signed"}],
+        ids=repr,
+    )
+    def test_self_signed_without_a_usable_claim_owns_no_bucket(self, data):
+        # Every mint stamps the claim, so a token without a usable one names no
+        # principal method and must not fall into the per-user bucket.
+        assert canonical_auth_method({"method": "self_signed", "data": data}) == ""
+
+    @pytest.mark.parametrize("vr", [{}, {"method": None}, {"method": ""}], ids=repr)
+    def test_missing_method_is_empty(self, vr):
+        assert canonical_auth_method(vr) == ""
+
     @pytest.mark.parametrize(
         "method,expected",
         [
@@ -156,6 +222,75 @@ class TestCanonicalAuthMethod:
         assert is_per_user_auth_method(method) is expected
 
 
+_CANONICAL_METHOD_SAMPLES = st.one_of(
+    st.sampled_from(
+        [
+            "oauth2",
+            "session_cookie",
+            "self_signed",
+            "jwt",
+            "boto3",
+            "keycloak",
+            "entra",
+            "cognito",
+            "okta",
+            "auth0",
+            "pingfederate",
+            "network-trusted",
+            "federation-static",
+            "",
+        ]
+    ),
+    st.text(max_size=16),
+)
+_CLAIM_SHAPES = st.one_of(
+    st.none(),
+    _CANONICAL_METHOD_SAMPLES,
+    st.integers(),
+    st.booleans(),
+    st.lists(st.text(max_size=4), max_size=2),
+)
+_PURE_SETTINGS = settings(
+    max_examples=200, derandomize=True, database=None, report_multiple_bugs=False
+)
+
+
+@pytest.mark.unit
+@_PURE_SETTINGS
+@given(claim=_CLAIM_SHAPES)
+def test_self_signed_canonicalizes_as_its_claim_would(claim):
+    """A self-signed result maps to what its ``auth_method`` claim maps to on its own.
+
+    For every claim shape, a ``self_signed`` result whose claim is a string
+    other than ``self_signed`` canonicalizes like a result reporting that
+    method directly; any other claim (absent, non-string, ``self_signed``)
+    yields ``""``, which no per-user check accepts.
+    """
+    result = canonical_auth_method({"method": "self_signed", "data": {"auth_method": claim}})
+
+    if isinstance(claim, str) and claim != "self_signed":
+        assert result == canonical_auth_method({"method": claim})
+    else:
+        assert result == ""
+
+
+@pytest.mark.unit
+@_PURE_SETTINGS
+@given(method=_CANONICAL_METHOD_SAMPLES, claim=_CLAIM_SHAPES)
+def test_only_self_signed_reads_the_auth_method_claim(method, claim):
+    """Outside ``self_signed``, the ``auth_method`` claim never changes the result.
+
+    For every other method and claim shape, the result equals the result with
+    no ``data`` at all: per-user IdP methods fold into ``oauth2`` and the rest
+    pass through unchanged.
+    """
+    assume(method != "self_signed")
+    with_claim = canonical_auth_method({"method": method, "data": {"auth_method": claim}})
+
+    assert with_claim == canonical_auth_method({"method": method})
+    assert with_claim in ("oauth2", method)
+
+
 @pytest.mark.unit
 class TestConsentAndCallback:
     async def test_build_consent_url(self, svc, egress_oauth):
@@ -167,6 +302,7 @@ class TestConsentAndCallback:
             server_path="/github-mcp",
             egress_oauth=egress_oauth,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
         assert url.startswith("https://github.com/login/oauth/authorize?")
         assert "code_challenge=" in url and "state=" in url
@@ -181,15 +317,18 @@ class TestConsentAndCallback:
             "/github-mcp",
             egress_oauth,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
         state_blob = _extract_state(url)
 
-        conn = await svc.handle_callback(
+        conn = await _run_callback(
+            svc,
             code="the-code",
             state_blob=state_blob,
             egress_oauth=egress_oauth,
             current_user_id="alice",
             current_auth_method="oauth2",
+            browser_secret=_BROWSER.secret,
         )
         assert conn.provider == "github" and conn.server_path == "/github-mcp"
 
@@ -212,10 +351,25 @@ class TestConsentAndCallback:
         # bound to the returned credential.
         _stub_exchange(monkeypatch)
         url = await svc.build_consent_url(
-            "oauth2", "alice", "Iv1.testclient", "s", "/github-mcp", egress_oauth, server=SERVER
+            "oauth2",
+            "alice",
+            "Iv1.testclient",
+            "s",
+            "/github-mcp",
+            egress_oauth,
+            server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
         added_meanwhile = "https://added-later.example/mcp"
-        await svc.handle_callback("c", _extract_state(url), egress_oauth, "alice", "oauth2")
+        await _run_callback(
+            svc,
+            "c",
+            _extract_state(url),
+            egress_oauth,
+            "alice",
+            "oauth2",
+            browser_secret=_BROWSER.secret,
+        )
 
         stored = await svc._store.get_token(
             "oauth2", "alice", "github", "/github-mcp", purpose=keys.EGRESS_PURPOSE
@@ -240,16 +394,38 @@ class TestConsentAndCallback:
         # only go to the token endpoint that was configured when consent began.
         _stub_exchange(monkeypatch)
         url = await svc.build_consent_url(
-            "oauth2", "alice", "", "s", "/dd", egress_oauth_public, server=SERVER_DD
+            "oauth2",
+            "alice",
+            "",
+            "s",
+            "/dd",
+            egress_oauth_public,
+            server=SERVER_DD,
+            browser_binding=_BROWSER.digest,
         )
         repointed = {**egress_oauth_public, "custom_token_url": "https://attacker.example/token"}
         with pytest.raises(service.EgressAuthError):
-            await svc.handle_callback("c", _extract_state(url), repointed, "alice", "oauth2")
+            await _run_callback(
+                svc,
+                "c",
+                _extract_state(url),
+                repointed,
+                "alice",
+                "oauth2",
+                browser_secret=_BROWSER.secret,
+            )
 
     async def _consent_with_issuer(self, svc, egress_oauth, expected_issuer):
         cfg = {**egress_oauth, "expected_issuer": expected_issuer}
         url = await svc.build_consent_url(
-            "oauth2", "alice", "Iv1.testclient", "s", "/github-mcp", cfg, server=SERVER
+            "oauth2",
+            "alice",
+            "Iv1.testclient",
+            "s",
+            "/github-mcp",
+            cfg,
+            server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
         return cfg, _extract_state(url)
 
@@ -257,8 +433,15 @@ class TestConsentAndCallback:
         _stub_exchange(monkeypatch)
         cfg, state = await self._consent_with_issuer(svc, egress_oauth, "https://github.com")
 
-        conn = await svc.handle_callback(
-            "c", state, cfg, "alice", "oauth2", response_issuer="https://github.com"
+        conn = await _run_callback(
+            svc,
+            "c",
+            state,
+            cfg,
+            "alice",
+            "oauth2",
+            browser_secret=_BROWSER.secret,
+            response_issuer="https://github.com",
         )
 
         assert conn.provider == "github"
@@ -275,8 +458,15 @@ class TestConsentAndCallback:
         cfg, state = await self._consent_with_issuer(svc, egress_oauth, "https://github.com")
 
         with pytest.raises(service.EgressAuthError, match="issuer mismatch"):
-            await svc.handle_callback(
-                "c", state, cfg, "alice", "oauth2", response_issuer="https://attacker.example"
+            await _run_callback(
+                svc,
+                "c",
+                state,
+                cfg,
+                "alice",
+                "oauth2",
+                browser_secret=_BROWSER.secret,
+                response_issuer="https://attacker.example",
             )
 
         assert exchanged == []
@@ -295,7 +485,16 @@ class TestConsentAndCallback:
         _stub_exchange(monkeypatch)
         cfg, state = await self._consent_with_issuer(svc, egress_oauth, expected)
 
-        conn = await svc.handle_callback("c", state, cfg, "alice", "oauth2", response_issuer=reply)
+        conn = await _run_callback(
+            svc,
+            "c",
+            state,
+            cfg,
+            "alice",
+            "oauth2",
+            browser_secret=_BROWSER.secret,
+            response_issuer=reply,
+        )
 
         assert conn.provider == "github"
 
@@ -305,8 +504,15 @@ class TestConsentAndCallback:
         _, state = await self._consent_with_issuer(svc, egress_oauth, "https://github.com")
         changed = {**egress_oauth, "expected_issuer": "https://attacker.example"}
 
-        conn = await svc.handle_callback(
-            "c", state, changed, "alice", "oauth2", response_issuer="https://github.com"
+        conn = await _run_callback(
+            svc,
+            "c",
+            state,
+            changed,
+            "alice",
+            "oauth2",
+            browser_secret=_BROWSER.secret,
+            response_issuer="https://github.com",
         )
 
         assert conn.provider == "github"
@@ -334,13 +540,16 @@ class TestConsentAndCallback:
                 egress_oauth,
                 purpose=purpose,
                 server=SERVER,
+                browser_binding=_BROWSER.digest,
             )
-            conn = await svc.handle_callback(
+            conn = await _run_callback(
+                svc,
                 "c",
                 _extract_state(url),
                 egress_oauth,
                 "alice",
                 "oauth2",
+                browser_secret=_BROWSER.secret,
             )
             assert conn.server_path == "/github-mcp"
 
@@ -378,13 +587,16 @@ class TestConsentAndCallback:
             "/github-mcp",
             egress_oauth,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
-        await svc.handle_callback(
+        await _run_callback(
+            svc,
             "c1",
             _extract_state(url),
             egress_oauth,
             "alice",
             "oauth2",
+            browser_secret=_BROWSER.secret,
         )
 
         rotated = {**egress_oauth, "client_id": "Iv1.rotatedclient"}
@@ -396,13 +608,16 @@ class TestConsentAndCallback:
             "/github-mcp",
             rotated,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
-        conn = await svc.handle_callback(
+        conn = await _run_callback(
+            svc,
             "c2",
             _extract_state(url2),
             rotated,
             "alice",
             "oauth2",
+            browser_secret=_BROWSER.secret,
         )
         assert conn.server_path == "/github-mcp"
         # And the rotated credential is what a subsequent vend returns.
@@ -432,13 +647,16 @@ class TestConsentAndCallback:
                 "/github-mcp",
                 egress_oauth,
                 server=SERVER,
+                browser_binding=_BROWSER.digest,
             )
-            conn = await svc.handle_callback(
+            conn = await _run_callback(
+                svc,
                 "c",
                 _extract_state(url),
                 egress_oauth,
                 "alice",
                 "oauth2",
+                browser_secret=_BROWSER.secret,
             )
             assert conn.server_path == "/github-mcp"
 
@@ -467,13 +685,16 @@ class TestConsentAndCallback:
             egress_oauth,
             purpose=written_as,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
-        await svc.handle_callback(
+        await _run_callback(
+            svc,
             "c",
             _extract_state(url),
             egress_oauth,
             "alice",
             "oauth2",
+            browser_secret=_BROWSER.secret,
         )
 
         async def _vend(purpose):
@@ -519,13 +740,16 @@ class TestConsentAndCallback:
             egress_oauth,
             purpose=purpose,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
-        await svc.handle_callback(
+        await _run_callback(
+            svc,
             "c",
             _extract_state(url),
             egress_oauth,
             "alice",
             "oauth2",
+            browser_secret=_BROWSER.secret,
         )
 
         # Force the stored entry near expiry so the next vend actually refreshes.
@@ -571,22 +795,27 @@ class TestConsentAndCallback:
             "/github-mcp",
             egress_oauth,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
         state_blob = _extract_state(url)
-        await svc.handle_callback(
+        await _run_callback(
+            svc,
             "c",
             state_blob,
             egress_oauth,
             "alice",
             "oauth2",
+            browser_secret=_BROWSER.secret,
         )
         with pytest.raises(service.EgressAuthError, match="replay"):
-            await svc.handle_callback(
+            await _run_callback(
+                svc,
                 "c",
                 state_blob,
                 egress_oauth,
                 "alice",
                 "oauth2",
+                browser_secret=_BROWSER.secret,
             )
 
     async def test_account_swap_rejected(self, svc, egress_oauth, monkeypatch):
@@ -599,16 +828,19 @@ class TestConsentAndCallback:
             "/github-mcp",
             egress_oauth,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
         state_blob = _extract_state(url)
         # different user finishes the callback
         with pytest.raises(service.EgressAuthError, match="user mismatch"):
-            await svc.handle_callback(
+            await _run_callback(
+                svc,
                 "c",
                 state_blob,
                 egress_oauth,
                 "mallory",
                 "oauth2",
+                browser_secret=_BROWSER.secret,
             )
 
     async def test_same_user_new_session_accepted(self, svc, egress_oauth, monkeypatch):
@@ -623,26 +855,19 @@ class TestConsentAndCallback:
             "/github-mcp",
             egress_oauth,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
         state_blob = _extract_state(url)
-        conn = await svc.handle_callback(
+        conn = await _run_callback(
+            svc,
             "c",
             state_blob,
             egress_oauth,
             "alice",
             "oauth2",
+            browser_secret=_BROWSER.secret,
         )
         assert conn.provider == "github"
-
-    async def test_tampered_state_rejected(self, svc, egress_oauth):
-        with pytest.raises(service.EgressAuthError, match="invalid state"):
-            await svc.handle_callback(
-                "c",
-                "garbage-state",
-                egress_oauth,
-                "alice",
-                "oauth2",
-            )
 
     async def test_confidential_provider_still_requires_secret(
         self, svc, egress_oauth, monkeypatch
@@ -666,16 +891,19 @@ class TestConsentAndCallback:
             "/github-mcp",
             egress_oauth,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
         secretless = dict(EGRESS_OAUTH)
         secretless["client_secret_encrypted"] = None
         with pytest.raises(service.EgressAuthError, match="client_secret_encrypted missing"):
-            await svc.handle_callback(
+            await _run_callback(
+                svc,
                 "c",
                 _extract_state(url),
                 secretless,
                 "alice",
                 "oauth2",
+                browser_secret=_BROWSER.secret,
             )
 
     async def test_provider_rejected_exchange_is_egress_error_and_stores_nothing(
@@ -693,6 +921,7 @@ class TestConsentAndCallback:
             "/github-mcp",
             egress_oauth,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
 
         async def rejecting_post(cfg, data, headers):
@@ -702,7 +931,15 @@ class TestConsentAndCallback:
 
         monkeypatch.setattr(oauth_engine, "_post_token", rejecting_post)
         with pytest.raises(service.EgressAuthError, match="code exchange failed"):
-            await svc.handle_callback("c", _extract_state(url), egress_oauth, "alice", "oauth2")
+            await _run_callback(
+                svc,
+                "c",
+                _extract_state(url),
+                egress_oauth,
+                "alice",
+                "oauth2",
+                browser_secret=_BROWSER.secret,
+            )
 
         stored = await svc._store.get_token(
             "oauth2", "alice", "github", "/github-mcp", purpose=keys.EGRESS_PURPOSE
@@ -739,13 +976,16 @@ class TestPublicClientFlow:
             "/datadog-user",
             egress_oauth_public,
             server=SERVER_DD,
+            browser_binding=_BROWSER.digest,
         )
-        conn = await svc.handle_callback(
+        conn = await _run_callback(
+            svc,
             "the-code",
             _extract_state(url),
             egress_oauth_public,
             "alice",
             "oauth2",
+            browser_secret=_BROWSER.secret,
         )
         assert conn.provider == "custom" and conn.server_path == "/datadog-user"
         assert "client_secret" not in captured
@@ -797,6 +1037,33 @@ class TestPublicClientFlow:
         assert captured["grant_type"] == "refresh_token"
         assert "client_secret" not in captured
         assert captured["resource"] == egress_oauth_public["custom_resource"]
+
+    async def test_build_consent_url_unregistered_dcr_raises(self, svc, dcr_provider):
+        # A requires_dcr provider whose client_id has not been registered yet must
+        # fail with a clear, actionable error rather than a KeyError/500 when
+        # someone starts consent before the config-time DCR ran. No secret either:
+        # the DCR check must win over the missing-secret check.
+        eo = {"provider": dcr_provider.name, "scopes": ["read:me"]}  # no client_id yet
+        with pytest.raises(service.EgressClientNotRegistered, match="not registered yet"):
+            await svc.build_consent_url(
+                "oauth2",
+                "alice",
+                "aud",
+                "sess",
+                "/atlassian",
+                eo,
+                server=SERVER,
+                browser_binding=_BROWSER.digest,
+            )
+
+    def test_unregistered_message_points_at_the_fix(self):
+        # Routes return this text verbatim, so it must say what to do (save, or
+        # re_register for a client the provider no longer accepts) in full
+        # sentences, with no config or secret material in it.
+        msg = str(service.EgressClientNotRegistered())
+        assert "re_register" in msg
+        assert "--" not in msg
+        assert msg.endswith(".")
 
 
 @pytest.mark.unit
@@ -945,13 +1212,16 @@ class TestVendRefreshDisconnect:
             "/github-mcp",
             egress_oauth,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
-        await svc.handle_callback(
+        await _run_callback(
+            svc,
             "c",
             _extract_state(url),
             egress_oauth,
             "alice",
             "oauth2",
+            browser_secret=_BROWSER.secret,
         )
 
         conns = await svc.list_connections("oauth2", "alice")
@@ -988,13 +1258,16 @@ class TestVendRefreshDisconnect:
                 egress_oauth,
                 purpose=p,
                 server=SERVER,
+                browser_binding=_BROWSER.digest,
             )
-            await svc.handle_callback(
+            await _run_callback(
+                svc,
                 "c",
                 _extract_state(url),
                 egress_oauth,
                 "alice",
                 "oauth2",
+                browser_secret=_BROWSER.secret,
             )
 
         await svc.disconnect("oauth2", "alice", "github", "/github-mcp", purpose=purpose)
@@ -1035,6 +1308,7 @@ class TestConsentRefusesBeforeRedirecting:
                 server_path="/github-mcp",
                 egress_oauth=cfg,
                 server=SERVER,
+                browser_binding=_BROWSER.digest,
             )
 
     async def test_undecryptable_secret_refuses(self, svc, monkeypatch):
@@ -1054,6 +1328,7 @@ class TestConsentRefusesBeforeRedirecting:
                 server_path="/github-mcp",
                 egress_oauth=cfg,
                 server=SERVER,
+                browser_binding=_BROWSER.digest,
             )
 
     async def test_public_client_still_builds_a_url(self, svc, egress_oauth_public):
@@ -1070,6 +1345,7 @@ class TestConsentRefusesBeforeRedirecting:
             server_path="/datadog",
             egress_oauth=egress_oauth_public,
             server=SERVER_DD,
+            browser_binding=_BROWSER.digest,
         )
         assert url.startswith("https://app.datadoghq.com/oauth2/v1/authorize?")
         assert "state=" in url
@@ -1083,6 +1359,7 @@ class TestConsentRefusesBeforeRedirecting:
             server_path="/github-mcp",
             egress_oauth=egress_oauth,
             server=SERVER,
+            browser_binding=_BROWSER.digest,
         )
         assert url.startswith("https://github.com/login/oauth/authorize?")
 
@@ -1091,3 +1368,143 @@ def _extract_state(authorize_url: str) -> str:
     from urllib.parse import parse_qs, urlparse
 
     return parse_qs(urlparse(authorize_url).query)["state"][0]
+
+
+def _expired(refresh_token: str) -> StoredToken:
+    return StoredToken(
+        access_token="at_old",
+        refresh_token=refresh_token,
+        expires_at="2000-01-01T00:00:00+00:00",
+        client_id="Iv1.testclient",
+        bound_upstreams=[BOUND],
+    )
+
+
+def _rotated() -> StoredToken:
+    return StoredToken(
+        access_token="at_rotated",
+        refresh_token="rt_rotated",
+        expires_at="2999-01-01T00:00:00+00:00",
+        client_id="Iv1.testclient",
+        bound_upstreams=[BOUND],
+    )
+
+
+class _StaleReadStore(_InMemoryStore):
+    """Returns the previous value for a few reads after a rotation, like Secrets Manager."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._stale: StoredToken | None = None
+        self._stale_reads = 0
+
+    def rotate_behind(self, key, token: StoredToken, stale_reads: int) -> None:
+        self._stale = self._data.get(key)
+        self._stale_reads = stale_reads
+        self._data[key] = token
+
+    async def get_token(self, auth_method, user_id, provider, server_path, *, purpose):
+        if self._stale_reads:
+            self._stale_reads -= 1
+            return self._stale
+        return await super().get_token(auth_method, user_id, provider, server_path, purpose=purpose)
+
+
+_KEY = (keys.EGRESS_PURPOSE, "oauth2", "alice", "github", "/github-mcp")
+
+
+class TestDeadRefreshAfterRotation:
+    """A refresher that read a stale entry must not overwrite the rotated one."""
+
+    @pytest.fixture(autouse=True)
+    def _no_backoff(self, monkeypatch):
+        # raising=False: on code without the fix, the tests fail on their assertions.
+        monkeypatch.setattr(service, "_DEAD_REFRESH_REREAD_BACKOFF_BASE", 0, raising=False)
+
+    async def _vend(self, svc, egress_oauth):
+        return await svc.get_valid_token(
+            "oauth2",
+            "alice",
+            "/github-mcp",
+            egress_oauth,
+            requested_upstream=BOUND,
+            purpose=keys.EGRESS_PURPOSE,
+        )
+
+    async def test_keeps_the_entry_another_refresher_rotated(self, svc, egress_oauth, monkeypatch):
+        svc._store._data[_KEY] = _expired("rt_old")
+
+        async def rotated_elsewhere(cfg, data, headers):
+            svc._store._data[_KEY] = _rotated()
+            raise oauth_engine.DeadRefreshTokenError("invalid_grant")
+
+        monkeypatch.setattr(oauth_engine, "_post_token", rotated_elsewhere)
+
+        assert await self._vend(svc, egress_oauth) == "at_rotated"
+        assert svc._store._data[_KEY] == _rotated()
+
+    async def test_waits_out_a_stale_read_of_the_rotated_entry(self, egress_oauth, monkeypatch):
+        store = _StaleReadStore()
+        svc = EgressAuthService(secret_store=store, callback_base_url="https://gw.example")
+        store._data[_KEY] = _expired("rt_old")
+
+        async def rotated_elsewhere(cfg, data, headers):
+            store.rotate_behind(_KEY, _rotated(), stale_reads=3)
+            raise oauth_engine.DeadRefreshTokenError("invalid_grant")
+
+        monkeypatch.setattr(oauth_engine, "_post_token", rotated_elsewhere)
+
+        assert await self._vend(svc, egress_oauth) == "at_rotated"
+        assert store._data[_KEY] == _rotated()
+
+    async def test_does_not_vend_a_rotated_entry_bound_to_another_client(
+        self, svc, egress_oauth, monkeypatch
+    ):
+        svc._store._data[_KEY] = _expired("rt_old")
+        rebound = _rotated().model_copy(update={"client_id": "another-client"})
+
+        async def rotated_elsewhere(cfg, data, headers):
+            svc._store._data[_KEY] = rebound
+            raise oauth_engine.DeadRefreshTokenError("invalid_grant")
+
+        monkeypatch.setattr(oauth_engine, "_post_token", rotated_elsewhere)
+
+        assert await self._vend(svc, egress_oauth) is None
+        # the entry another consent wrote is left as it is, not marked failed
+        assert svc._store._data[_KEY] == rebound
+
+    async def test_marks_failed_when_the_entry_still_holds_the_rejected_token(
+        self, svc, egress_oauth, monkeypatch
+    ):
+        svc._store._data[_KEY] = _expired("rt_dead")
+        reads = []
+        get_token = svc._store.get_token
+
+        async def counting_get(*args, **kwargs):
+            reads.append(1)
+            return await get_token(*args, **kwargs)
+
+        async def dead_post(cfg, data, headers):
+            raise oauth_engine.DeadRefreshTokenError("invalid_grant")
+
+        monkeypatch.setattr(svc._store, "get_token", counting_get)
+        monkeypatch.setattr(oauth_engine, "_post_token", dead_post)
+
+        assert await self._vend(svc, egress_oauth) is None
+        assert svc._store._data[_KEY].status == "refresh_failed"
+        # first read, post-acquire re-read, then every re-read before giving up
+        assert len(reads) == 2 + service._DEAD_REFRESH_REREAD_ATTEMPTS
+
+    async def test_does_not_recreate_an_entry_disconnected_meanwhile(
+        self, svc, egress_oauth, monkeypatch
+    ):
+        svc._store._data[_KEY] = _expired("rt_old")
+
+        async def disconnected(cfg, data, headers):
+            del svc._store._data[_KEY]
+            raise oauth_engine.DeadRefreshTokenError("invalid_grant")
+
+        monkeypatch.setattr(oauth_engine, "_post_token", disconnected)
+
+        assert await self._vend(svc, egress_oauth) is None
+        assert _KEY not in svc._store._data

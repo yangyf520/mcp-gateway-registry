@@ -8,12 +8,162 @@ global:
   image:
     # Container registry (host + optional namespace), e.g. "public.ecr.aws/p3v1o3c6"
     registry: public.ecr.aws/p3v1o3c6
-    tag: 1.36.0
+    tag: 1.39.0
     pullPolicy: IfNotPresent
   # When installing chart from repository, add --set global.chartVersion=$(git rev-parse HEAD) to add the git hash to a configmap for debugging
   chartVersion:
+  # SSRF guard CIDR allowlist (SSRF_ALLOWED_CIDRS), set once for registry,
+  # auth-server and mcpgw so the three cannot drift. Comma-separated ranges for
+  # internal MCP servers (e.g. the cluster service CIDR "172.20.0.0/16"); a listed
+  # range also admits reserved IPv4 inside it, such as Istio ServiceEntry VIPs in
+  # "240.240.0.0/16" (#2018). Wins over each subchart's app.ssrfAllowedCidrs, which
+  # stays for standalone installs. Cloud metadata/credential, link-local and
+  # multicast addresses are never permitted.
+  ssrfAllowedCidrs: ""
+  # SSRF guard hostname allowlist (SSRF_ALLOWED_HOSTS), set once for the registry
+  # and the auth-server. The registry's health check and the auth-server's MCP
+  # proxy hop apply the same SSRF profile to each upstream, so a private upstream
+  # listed only for the registry would pass its health check and then be refused
+  # at the hop. Comma-separated exact hostnames (no wildcards), e.g.
+  # "obo-echo.<ns>.svc.cluster.local". Wins over registry.app.ssrfAllowedHosts and
+  # auth-server.app.ssrfAllowedHosts, which stay for standalone installs; the
+  # stack refuses to render if either is set to a different value. Cloud
+  # metadata and workload-credential addresses are never permitted.
+  ssrfAllowedHosts: ""
+  # GATEWAY_PROXY_ALLOW_PRIVATE_TARGETS for the registry and the auth-server.
+  # true admits any private/loopback upstream (metadata always denied) at
+  # registration, the health check, the MCP proxy hop and the generic proxy.
+  # Prefer ssrfAllowedHosts / ssrfAllowedCidrs. true here or in either
+  # subchart's app.gatewayProxyAllowPrivateTargets turns it on; the stack refuses
+  # to render if a subchart sets true while this is false.
+  gatewayProxyAllowPrivateTargets: false
+  # Optional service mesh (see the block comment further down near `openbao:`).
+  # Under global so the one setting reaches the subcharts and the stack's own
+  # mesh templates with no second copy. Only "istio" is implemented today.
+  serviceMesh:
+    # Main switch. When false, nothing mesh-related renders and no workload is
+    # annotated for injection. The first upgrade to this chart version restarts Keycloak once (see keycloak.podAnnotations).
+    enabled: false
+    # Which mesh to render for. The discriminator is a seam for other meshes;
+    # a value other than "istio" renders no Istio objects or annotations.
+    type: istio
+    mtls:
+      # Namespace PeerAuthentication mTLS mode. STRICT (default) rejects
+      # plaintext arriving at any pod in the namespace, so every caller of these
+      # pods must be meshed, apart from the exceptions below. It does not affect
+      # traffic these pods send out (for example to MCP backends elsewhere).
+      # PERMISSIVE accepts both mTLS and plaintext: use it for the first rollout,
+      # before every pod has a sidecar (see docs/service-mesh-deployment.md).
+      mode: STRICT
+      # Ports kept PERMISSIVE when mode is STRICT, for callers that cannot do
+      # mTLS. The AuthorizationPolicies still apply on these ports.
+      strictExceptions:
+        # The load balancer reaching the registry's nginx (8080, 8443). Turn off
+        # once an Istio ingress gateway fronts the registry.
+        registryEntrypoint: true
+        # The Kubernetes API server calling the MongoDB operator's validating
+        # webhook. Port is the operator's MDB_WEBHOOK_PORT (default 1993).
+        mongodbOperatorWebhook: true
+        mongodbOperatorWebhookPort: 1993
+    istio:
+      # On classic sidecars this holds app startup until the Envoy proxy is
+      # ready. Harmless with Kubernetes native sidecars (1.29+), which already
+      # start the sidecar before app containers.
+      holdApplicationUntilProxyStarts: true
+      # Run the registry pods' sidecar in TPROXY interception mode so nginx sees
+      # the caller's real address. Off by default because it needs more pod
+      # privilege: the registry's istio-proxy container then runs as root with
+      # NET_ADMIN, which the "baseline" and "restricted" Pod Security profiles
+      # reject. With it off, the audit log's client_ip is 127.0.0.6 and the end
+      # user is in request.forwarded_for (see docs/service-mesh-deployment.md,
+      # "Client IP in the audit log"). An Istio ingress gateway in front of the
+      # registry fixes client_ip without it.
+      preserveClientIp: false
+    # Istio ingress gateway in front of the registry, rendered from plain
+    # resources (no Gateway API CRDs, no extra Helm install). Two switches so
+    # the gateway can be checked in-cluster before traffic moves to it.
+    ingressGateway:
+      # Render the gateway: ServiceAccount, Deployment (Istio injects the
+      # gateway Envoy), ClusterIP Service, HTTPS Gateway, VirtualService to the
+      # registry, and a TLS certificate. Traffic does not use it until
+      # routeIngress is true.
+      enabled: false
+      # Point the ALB Ingress at the gateway over HTTPS instead of at the
+      # registry over HTTP. Also admits only the load balancer's CIDRs to the
+      # gateway, only the gateway and mcpgw to the registry's HTTP port, closes
+      # the registry's TLS port and makes the registry fully STRICT. nginx does
+      # not trust the gateway's forwarded headers (see the docs on client IPs).
+      # Requires enabled: true, authorizationPolicies.enabled: true,
+      # mtls.mode: STRICT and registry.app.trustedRealIpCidrs; the render fails
+      # otherwise.
+      routeIngress: false
+      # Security groups for the gateway pods (EKS Security Groups for Pods,
+      # rendered as a SecurityGroupPolicy). Use one that admits 8443 only from
+      # the load balancer's security group, so being in an allowed subnet is not
+      # enough to reach a listener that trusts one upstream proxy. Requires the
+      # VPC CNI with ENABLE_POD_ENI=true; empty renders nothing.
+      securityGroupIds: []
+      # Name of the gateway's Deployment, Service and ServiceAccount.
+      name: mcp-ingress-gateway
+      replicas: 2
+      resources: {}
+      tls:
+        # Kubernetes TLS Secret (tls.crt, tls.key) the gateway serves. Empty
+        # generates a self-signed certificate on first install and reuses it on
+        # upgrade. The ALB does not validate the target certificate, so
+        # self-signed still encrypts the ALB hop. With global.generateSecrets
+        # false (ArgoCD), set this to a Secret you manage.
+        existingSecret: ""
+    # AuthorizationPolicy set. When true (the default when the mesh is enabled),
+    # the stack renders one ALLOW AuthorizationPolicy per destination workload
+    # listing the source identities and container ports it accepts. A selected
+    # workload denies every request that matches no rule, including plaintext
+    # from pods without a sidecar, so enable this only after every pod in the
+    # namespace has a sidecar (see docs/service-mesh-deployment.md). Set false
+    # to run the mesh for mTLS without the identity layer.
+    authorizationPolicies:
+      enabled: true
+      # Istio trust domain used to build source principals
+      # (<trustDomain>/ns/<namespace>/sa/<serviceaccount>). "cluster.local" is
+      # the Istio default; override only if your mesh sets a custom trust domain.
+      trustDomain: cluster.local
   # Domain configuration - update this to your actual domain
   domain: "DOMAIN"
+  # Name the session cookie __Host-mcp_gateway_session (Secure, Path=/, no
+  # Domain) so no sibling subdomain can set or overwrite it. This one value
+  # sets SESSION_COOKIE_HOST_PREFIX for both the registry and the
+  # auth-server, which must agree. Requires global.ingress.tls=true,
+  # global.sessionCookieSecure=true, and an empty global.sessionCookieDomain;
+  # the subcharts then render SESSION_COOKIE_DOMAIN empty. Do not set
+  # registry.app.sessionCookieHostPrefix or auth-server.app.sessionCookieHostPrefix:
+  # the chart refuses one that differs from this value. Turning it on signs
+  # every user out once. See docs/design/cookie-security-design.md.
+  sessionCookieHostPrefix: false
+  # Mark the session cookie Secure on HTTPS requests; it is never Secure on
+  # plain HTTP. This one value sets SESSION_COOKIE_SECURE for both the registry
+  # and the auth-server, which must agree. Do not set
+  # auth-server.app.sessionCookieSecure: the chart refuses one that differs
+  # from this value.
+  sessionCookieSecure: true
+  # Session lifetime in seconds: how long the auth-server stores a session and
+  # the session cookie Max-Age, and how long the registry accepts the cookie
+  # signature. Must be a positive integer. This one value sets
+  # SESSION_MAX_AGE_SECONDS for both the registry and the auth-server, which
+  # must agree. Do not set registry.app.sessionMaxAgeSeconds or
+  # auth-server.app.sessionMaxAgeSeconds: the chart refuses one that differs
+  # from this value.
+  sessionMaxAgeSeconds: 28800
+  # Session cookie Domain attribute. Leave empty to default to
+  # ".<global.domain>" (cookie valid across all subdomains of the deployment
+  # domain). Override to a specific hostname (e.g. "mcpregistry.example.com")
+  # to scope tighter, or to a different parent (e.g. ".team.example.com") if
+  # this stack lives under a subdomain. This one value sets
+  # SESSION_COOKIE_DOMAIN for both the registry and the auth-server, which
+  # must agree: two domains leave the browser two session cookies, which both
+  # refuse. Do not set registry.app.sessionCookieDomain or
+  # auth-server.app.sessionCookieDomain: the chart refuses one that differs
+  # from the domain it renders (this value, or ".<global.domain>" when empty).
+  sessionCookieDomain: ""
   # Security settings
   # secretKey: If not provided, a random 64-character key is auto-generated
   # and shared between auth-server and registry via a shared secret.
@@ -55,7 +205,13 @@ global:
   #   mongodb.password
   #   global.federation.staticToken / .encryptionKey  (federation only)
   #   registry.egressAuth.markerSecret
+  #   openapiMcp.syncSecret.value  (OpenAPI MCP servers only)
   generateSecrets: true
+  # OpenAPI MCP servers (issue #2022). Name a Secret you manage that holds
+  # OPENAPI_MCP_SYNC_SECRET to stop the chart creating openapi-mcp-sync-secret.
+  # Both the registry and openapi-mcp read it.
+  openapiMcp:
+    existingSyncSecret: ""
   # Federation configuration - shared between registry and auth-server
   federation:
     staticTokenAuthEnabled: false # If not provided, defaults to false
@@ -69,7 +225,12 @@ global:
     type: keycloak
     keycloak:
       adminUsername: &keycloakAdmin "user"
-      realm: &keycloakRealm "mcp-gateway"
+      # Shared by the server, admin initialization and realm configuration Jobs.
+      adminExistingSecret: ""
+      adminExistingSecretPasswordKey: admin-password # pragma: allowlist secret
+      # Canonical public URL. Empty derives it from the gateway ingress.
+      externalUrl: ""
+      realm: "mcp-gateway"
       # Don't set password here - let Keycloak chart generate it
       # OIDC client secrets for the realm's mcp-gateway-web / mcp-gateway-m2m
       # clients. Left empty, the chart generates them on first install,
@@ -88,11 +249,9 @@ global:
   # also fronted by the registry pod's in-cluster nginx reverse proxy.
   ingress:
     inboundCidrs: # optional comma separated list of allowed inbound CIDR ranges
-    # Optional ALB ssl-policy applied to the HTTPS listener. Leave empty to
-    # let the AWS Load Balancer Controller use its own default
-    # (ELBSecurityPolicy-2016-08). Set a modern policy such as
-    # ELBSecurityPolicy-TLS-1-2-Ext-2018-06 when clients require newer TLS.
-    sslPolicy:
+    # Require TLS 1.3 on the ALB HTTPS listener. Set to "" to use the
+    # AWS Load Balancer Controller's default policy.
+    sslPolicy: ELBSecurityPolicy-TLS13-1-3-2021-06
     # Default ALB scheme applied to every ingress in the stack. Stack-level
     # override of each subchart's own global.ingress.scheme. Individual
     # ingresses can still override via <subchart>.ingress.scheme for cases
@@ -103,6 +262,8 @@ global:
     scheme: internet-facing
     className: alb
     tls: true
+    # Required when exposing an HTTP-only registry listener.
+    allowPlaintext: false
     # Routing mode: "subdomain" or "path"
     # - subdomain: mcpregistry.domain.com
     # - path:      domain.com/registry
@@ -114,12 +275,19 @@ global:
     # are bare lowercase DNS hostnames under the effective session-cookie domain
     # (default: .<global.domain>) so browser login can share its cookie.
     additionalHostnames: []
-    # Path prefixes used when routingMode: path. Keycloak's browser path
-    # (/keycloak) is not configurable here — it's pinned by the registry
-    # pod's nginx config and the stack templates that emit
-    # KEYCLOAK_EXTERNAL_URL.
+    # Registry path prefix for routingMode: path. Keycloak keeps /keycloak as
+    # an alias; configure its canonical prefix through
+    # global.authProvider.keycloak.externalUrl.
     paths:
       registry: /registry
+# Optional service mesh support (global.serviceMesh above). A service mesh is
+# highly encouraged but NOT required: with global.serviceMesh.enabled=false (the
+# default) the chart renders as it did before mesh support, apart from a one-time Keycloak restart on the first upgrade (keycloak.podAnnotations). The
+# chart does NOT install a mesh control plane (istiod is a cluster prerequisite);
+# it labels its own pods for sidecar injection and renders namespaced mesh policy
+# (PeerAuthentication, AuthorizationPolicy). Subchart pods it does not template
+# (Keycloak, PostgreSQL, OpenBao, the MongoDB operator) join through the
+# namespace label istio-injection=enabled. See docs/service-mesh-deployment.md.
 openbao:
   enabled: false # This is temporarily set to false as the actual usage is prepared in a different PR
   # NOTE: deliberately NO fullnameOverride here. The subchart's server-binding is
@@ -136,6 +304,11 @@ openbao:
   injector:
     enabled: false
   server:
+    # Extra annotations for the OpenBao server pods. Not needed for the service
+    # mesh: OpenBao joins through the namespace label istio-injection=enabled.
+    # Its StatefulSet uses the OnDelete strategy, so delete the pod to pick up a
+    # sidecar; it boots sealed and the unseal sidecar unseals it.
+    annotations: {}
     # Standalone (NOT dev): file storage on a PVC so vaulted tokens survive pod
     # restarts. Entirely Kubernetes-driven — NO KMS, NO Secrets Manager. The
     # vault starts SEALED on every boot; the openbaoInit Job (stack template)
@@ -231,118 +404,79 @@ mongodb:
   # prefer providing the URI via global.existingMongoCredentialsSecret.
   connectionString: &mongoConnectionString ""
 # Keycloak configuration
-# Set create: true to deploy Keycloak as part of this stack
-# Set create: false to use an external Keycloak instance
-# NOTE: When using Entra (global.authProvider.type: entra), set create: false
+# The bundled Keycloak and PostgreSQL deploy only for the active Keycloak provider.
+# Set create: false to use an external Keycloak instance.
 keycloak:
-  create: true # Deploy Keycloak in this stack (set to false for external Keycloak or Entra)
+  create: true
   image:
-    registry: docker.io
-    repository: bitnamilegacy/keycloak
-    tag: 26.3.3-debian-12-r0
-  global:
-    security:
-      allowInsecureImages: true
+    repository: quay.io/keycloak/keycloak
+    tag: "26.8.2"
   auth:
     adminUser: *keycloakAdmin
-    existingSecret: '{{ .Release.Name }}-keycloak'
-    # Keycloak admin password. Empty generates one on first install and
-    # preserves it across upgrades (see global.generateSecrets). Rendered into
-    # the Secret named by existingSecret above, which is what the bundled
-    # Bitnami chart reads. Keycloak bootstraps its admin user once, so setting
-    # this on an existing install does not change the password in the realm.
+    # The stack creates <release>-keycloak unless adminExistingSecret is set.
+    # Empty generates a password on first install and preserves it on upgrades.
+    # Changing this value does not change an existing Keycloak admin password.
     adminPassword: ""
+  # Set "cimd" with keycloak-configure.cimd.enabled=true to accept metadata documents.
+  features: ""
+  # Keycloak serves from its root; nginx strips the public /keycloak alias.
+  # Keep httpRelativePath=/ for the bundled gateway. Proxy headers use
+  # KC_PROXY_HEADERS=xforwarded. The separate sslInit Job replaces postStart.
+  postgres:
+    # Target role/database names, not passwords. Set custom names here once.
+    # Restore/existing overlays must not replace these reviewed values.
+    database: keycloak
+    username: keycloak
+    # Choose explicitly, then retain the mode on normal upgrades. Restore
+    # requires an operator-prepared snapshot with every source writer stopped.
+    bootstrap:
+      mode: ""
+      existingClaim: ""
+      sha256: ""
+      sourceQuiesced: false
+      existingVerified: false
   postgresql:
     auth:
-      existingSecret: '{{ .Release.Name }}-keycloak-postgresql'
-      # Keycloak's PostgreSQL credentials. Empty generates them on first
-      # install and preserves them across upgrades (see
-      # global.generateSecrets). Set them at FIRST install only: PostgreSQL
-      # initializes its roles from these values once, and changing them later
-      # while the PVC is retained causes the bn_keycloak authentication
-      # failure.
+      # The stack preserves these credentials in <release>-keycloak-postgresql.
+      # Set them on first install only. Changing a Secret does not change the
+      # database passwords on a retained volume. For an operator-owned Secret,
+      # use keycloak.postgres.existingSecret and its password-key settings.
       password: ""
       postgresPassword: ""
-    image:
-      registry: docker.io
-      repository: bitnamilegacy/postgresql
-      tag: 17.6.0-debian-12-r0
-  # Keycloak always serves from its own root (httpRelativePath defaults
-  # to "/" in the Bitnami chart). The registry pod's nginx rewrites
-  # browser traffic under /keycloak before forwarding, so Keycloak
-  # itself doesn't need to know about any URL prefix. DO NOT set
-  # keycloak.httpRelativePath to /keycloak/ — it breaks the /realms
-  # and /resources proxy locations in the registry's nginx config.
-
-  # NOTE: Keycloak uses Bitnami's `extraEnvVars` convention. Our own
-  # subcharts (auth-server, registry, mcpgw) use `extraEnv` instead —
-  # see the `<subchart>.extraEnv` sections later in this file. Both
-  # accept the Kubernetes EnvVar schema (name + value/valueFrom); only
-  # the key name differs.
-  extraEnvVars:
-    - name: KC_PROXY
-      value: edge
-    - name: KC_PROXY_HEADERS
-      value: xforwarded
-  ingress:
-    enabled: false
-  nodeSelector: {}
-  # Lifecycle hook to configure realm SSL settings
-  lifecycleHooks:
-    postStart:
-      exec:
-        command:
-          - "/bin/bash"
-          - "-c"
-          - |
-            (
-              echo "PostStart: Waiting for Keycloak to be ready..."
-              # Determine the base path - check if KC_HTTP_RELATIVE_PATH is set
-              BASE_PATH="${KC_HTTP_RELATIVE_PATH:-}"
-              BASE_URL="http://localhost:8080${BASE_PATH}"
-              echo "Using base URL: $BASE_URL"
-              for i in {1..120}; do
-                if curl -sf ${BASE_URL}/realms/$KC_SPI_ADMIN_REALM > /dev/null 2>&1; then
-                  echo "Keycloak ready after $i attempts"
-                  break
-                fi
-                sleep 5
-              done
-              sleep 10
-              echo "Configuring $KC_SPI_ADMIN_REALM realm..."
-              /opt/bitnami/keycloak/bin/kcadm.sh config credentials \
-                --config /tmp/kcadm.config \
-                --server ${BASE_URL} \
-                --realm $KC_SPI_ADMIN_REALM \
-                --user $KC_BOOTSTRAP_ADMIN_USERNAME \
-                --password $(cat $KC_BOOTSTRAP_ADMIN_PASSWORD_FILE)
-              /opt/bitnami/keycloak/bin/kcadm.sh update \
-                --config /tmp/kcadm.config \
-                realms/$KC_SPI_ADMIN_REALM \
-                -s sslRequired=NONE
-              echo "✓ $KC_SPI_ADMIN_REALM realm configured!"
-            ) > /tmp/poststart-config.log 2>&1 &
 # Keycloak configuration job
-# Automatically enabled when global.authProvider.type = "keycloak"
-# Set to false to skip configuration (e.g., when using pre-configured Keycloak)
-# NOTE: When using Entra (global.authProvider.type: entra), set enabled: false
+# The setup Job runs only for the active Keycloak provider.
+# Set enabled: false to leave an externally configured realm untouched.
 keycloak-configure:
-  enabled: true # Set to false to skip Keycloak configuration or when using Entra
+  enabled: true
   keycloak:
-    realm: *keycloakRealm
+    realm: "" # Inherits global.authProvider.keycloak.realm; conflicts are rejected.
     adminUser: *keycloakAdmin
-  # MCP Dynamic Client Registration (RFC 7591) realm setup. When true, the
-  # post-install/post-upgrade Job applies four changes that together let
-  # Claude Code, Claude.ai connectors, and Cursor self-register as OAuth
-  # clients against this realm:
-  #   - groups + audience mappers on the `basic` client-scope
-  #   - "Allowed Client Scopes" client-registration policy widened to all
-  #     realm scopes (anonymous + authenticated subTypes)
-  #   - "Trusted Hosts" policy relaxed for cloud-egress MCP clients
-  # Disable for closed deployments (no MCP coding-assistant users) or when
-  # using a pre-configured external Keycloak with its own DCR setup.
+  # Extra operator-provisioned clients with scopes outside the registration allowlist.
+  registrationTrustedClientIds: []
+  # DCR is opt-in. Both registration subtypes restrict scopes, client mappers
+  # and default roles. Turning DCR off disables anonymous registration and
+  # unlisted clients by default. Set sweepAcknowledged=false to require review.
+  # Exact keepClients entries supplement the built-in and safe-shape keep rules.
+  # Disable keycloak-configure entirely to leave an external realm untouched.
+  # Native Keycloak 26.8.2 requires DCR and CIMD to be exclusive. Set one
+  # enabled flag true and the other false in the same upgrade.
   dcr:
-    enabled: true
+    enabled: false
+    sweepAcknowledged: true
+    keepClients: []
+  # Requires Keycloak 26.8.2 and keycloak.features: "cimd".
+  # Native callback/JWKS hosts share a list; protect outbound fetches separately.
+  # To switch from CIMD to DCR, review and acknowledge any CIMD client sweep.
+  # Already disabled clients are not re-enabled when switching back.
+  cimd:
+    enabled: false
+    sweepAcknowledged: false
+    trustedDomains:
+      - vscode.dev
+      - code.visualstudio.com
+      - claude.ai
+      - "127.0.0.1"
+      - localhost
 # Mongodb configuration job
 mongodb-configure:
   enabled: true # Whether to run the MongoDB configuration job
@@ -378,14 +512,6 @@ registry:
     # extra configuration. See docs/forward-proxy-egress.md before turning it on.
     # egressForwardProxyEnabled: false
     replicas: 2 # set to > 1 replica for high availability
-    # Session cookie Domain attribute. Leave empty to default to
-    # ".<global.domain>" (cookie valid across all subdomains of the
-    # deployment domain). Override to a specific hostname (e.g.
-    # "mcpregistry.example.com") to scope tighter, or to a different
-    # parent (e.g. ".team.example.com") if this stack lives under a
-    # subdomain. Keep this in sync with auth-server.app.sessionCookieDomain
-    # below — both services read the same cookie.
-    sessionCookieDomain: ""
     # Deployment mode: with-gateway (nginx integration) or registry-only (catalog only)
     deploymentMode: with-gateway
     # Registry mode: full, skills-only, mcp-servers-only, agents-only
@@ -517,6 +643,13 @@ registry:
     # Tool-level access control (issue #1026)
     mcpToolsListFilterEnabled: true # Registry-side awareness of the MCP tools/list filter (also read by auth-server)
     toolFilterAuditLogLevel: "INFO" # Audit log level for tool-prune events (DEBUG, INFO, WARNING)
+    # Health checks and tool list refresh (issue #2050)
+    healthCheckIntervalSeconds: 300 # Seconds between health checks of every server; also one tool refresh cycle
+    toolRefreshEnabled: false # Fetch tools again from servers that stay healthy, on a schedule. Each replica refreshes on its own
+    toolRefreshEveryCycles: 3 # Fetch each healthy server once every N health cycles (1-1000); 3 x 300 s = 15 min
+    toolFetchMaxConcurrency: 5 # Most background tool fetches one replica runs at once (1-100)
+    # Tool access listing (issue #2102): what an owner who is not an admin sees. none or owned
+    toolAccessOwnerView: "none" # none: only admins and read-only admins; owned: owners also see their own servers' tools
     # Gateway generic-proxy feature (registry-consumed). Ships DISABLED. See the
     # auth-server section for the eleven auth-server-consumed knobs + the egress
     # NetworkPolicy that MUST be deployed before enabling.
@@ -536,6 +669,15 @@ registry:
     customEntityTypesEnabled: false # Main switch for dynamic tabs + endpoints; off = no behavior change
     customTypeCacheTtlSeconds: 60 # TTL (s) for the in-process custom-type descriptor cache
     maxCustomRecordsPerType: 0 # Soft cap on records per type (0 = unlimited); rejects create at cap
+    # OpenAPI MCP servers (issue #2022). Must equal openapiMcp.enabled and
+    # auth-server.app.openapiMcpEnabled below; a render-time check fails when
+    # they differ.
+    openapiMcpEnabled: false
+    openapiMcpMaxServers: 10 # 1 to 100
+    openapiMcpMaxTargetsPerServer: 10 # 1 to 50
+    openapiMcpMaxToolsPerTarget: 100 # 1 to 500
+    openapiMcpSpecMaxBytes: 5242880 # 1 KiB to 20 MiB
+    openapiMcpReconcileIntervalSeconds: 60 # 10 to 3600
     # PRM `scopes_supported` override. Default matches Keycloak-DCR setup
     # (Claude Code, Claude.ai, Cursor) — the three scopes are present in every
     # Keycloak realm by default, so DCR succeeds. Set to "" to derive from the
@@ -630,10 +772,36 @@ registry:
   #   key: ca-bundle.pem
   #   mountPath: /etc/ssl/mcp-gateway
 
+  # Runtime UI branding (logos, favicon, colors, named themes, fonts) without an
+  # image rebuild. Create the ConfigMap yourself from a branding folder:
+  #   kubectl create configmap registry-branding --from-file=./branding/
+  # The whole ConfigMap is mounted read-only at mountPath and the chart sets
+  # UI_BRANDING_DIR to it; edits reach the pod without a restart. See
+  # docs/ui-branding.md.
+  # branding:
+  #   enabled: true
+  #   existingConfigMap: registry-branding
+  #   mountPath: /app/branding
+
   # Extra env vars / envFrom sources appended to the registry container.
   # See charts/registry/values.yaml for validation rules, reserved names,
   # and footgun warnings. These values are forwarded to the registry
   # subchart unchanged.
+  extraEnv: []
+  extraEnvFrom: []
+# OpenAPI MCP servers (issue #2022, disabled by default). Deploys one
+# openapi-mcp pod that serves REST APIs from OpenAPI specs as MCP servers. Only
+# the registry and auth-server pods can reach it (NetworkPolicy). Set
+# registry.app.openapiMcpEnabled and auth-server.app.openapiMcpEnabled to the
+# same value. The SSRF settings under openapiMcp.app must match the
+# registry's (ssrfAllowedHosts, gatewayProxyAllowPrivateTargets,
+# egressOauthTrustedIdpHosts, egressForwardProxyEnabled); a render-time check
+# fails when they differ. global.ssrfAllowedCidrs applies to both.
+# See charts/openapi-mcp/values.yaml for every field.
+openapiMcp:
+  enabled: false
+  app:
+    replicas: 1 # Must be 1
   extraEnv: []
   extraEnvFrom: []
 # MCPGW MCP server configuration.
@@ -688,9 +856,6 @@ auth-server:
     # extra configuration. See docs/forward-proxy-egress.md before turning it on.
     # egressForwardProxyEnabled: false
     replicas: 2 # set to > 1 replica for high availability
-    # Session cookie Domain attribute. See registry.app.sessionCookieDomain
-    # above for guidance — keep these two in sync.
-    sessionCookieDomain: ""
     # Internal JWT configuration
     jwtIssuer: "mcp-auth-server" # Issuer claim for internal JWT tokens
     jwtAudience: "mcp-registry" # Audience claim for internal JWT tokens
@@ -717,6 +882,11 @@ auth-server:
     # SHARED master switch. Stack rendering fails unless this exactly matches
     # registry.app.gatewayGenericProxyEnabled and an egress policy is declared.
     gatewayGenericProxyEnabled: false
+    # OpenAPI MCP servers (issue #2022). The mcp-proxy hop forwards
+    # per-user-credential calls to the openapi-mcp container. Must equal
+    # openapiMcp.enabled and registry.app.openapiMcpEnabled; a render-time check
+    # fails when they differ. The auth server never receives the sync secret.
+    openapiMcpEnabled: false
     genericProxyTokenTtlSeconds: 30
     genericProxyMaxBodyBytes: "10485760" # string to avoid Helm float sci-notation
     gatewayGenericRequireBearerForWrites: true
@@ -740,7 +910,7 @@ auth-server:
     otelExporterOtlpEndpoint: "" # OTLP endpoint URL (e.g., http://otel-collector:4317)
   keycloak:
     enabled: true
-    realm: *keycloakRealm
+    realm: "" # Inherits global.authProvider.keycloak.realm; conflicts are rejected.
     m2mClientId: "" # Optional: M2M client ID
     m2mClientSecret: "" # Optional: M2M client secret
     # externalUrl will be templated in the subchart using global.domain

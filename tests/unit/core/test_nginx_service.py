@@ -73,10 +73,14 @@ def nginx_service():
         # Mock settings.nginx_updates_enabled to True for testing
         with patch("registry.core.nginx_service.settings") as mock_settings:
             mock_settings.nginx_updates_enabled = True
+            mock_settings.auth_provider = "keycloak"
             mock_settings.deployment_mode = MagicMock()
             mock_settings.deployment_mode.value = "with-gateway"
             mock_settings.nginx_config_path = "/etc/nginx/conf.d/nginx_rev_proxy.conf"
             mock_settings.auth_server_url = "http://auth-server:8888"
+            mock_settings.registry_url = "https://gateway.example.com"
+            mock_settings.keycloak_url = "http://keycloak:8080"
+            mock_settings.keycloak_external_url = "http://localhost:8080"
             mock_settings.auth_server_nginx_marker_secret = (
                 "test-nginx-marker-secret-0123456789abcdef"
             )
@@ -524,6 +528,9 @@ async def test_a2a_blocks_emitted_when_flag_enabled(
         mock_settings.a2a_reverse_proxy_effective = True
         mock_settings.nginx_config_path = "/etc/nginx/conf.d/nginx_rev_proxy.conf"
         mock_settings.auth_server_url = "http://auth-server:8888"
+        mock_settings.registry_url = "https://gateway.example.com"
+        mock_settings.keycloak_url = "http://keycloak:8080"
+        mock_settings.keycloak_external_url = "http://localhost:8080"
         mock_settings.auth_server_nginx_marker_secret = "test-nginx-marker-secret-0123456789abcdef"
         with patch.object(nginx_service.nginx_template_path, "exists", return_value=True):
             with patch("builtins.open", mock_open(read_data=template_content)):
@@ -559,6 +566,9 @@ async def test_a2a_blocks_skipped_when_flag_disabled(
         mock_settings.a2a_reverse_proxy_effective = False
         mock_settings.nginx_config_path = "/etc/nginx/conf.d/nginx_rev_proxy.conf"
         mock_settings.auth_server_url = "http://auth-server:8888"
+        mock_settings.registry_url = "https://gateway.example.com"
+        mock_settings.keycloak_url = "http://keycloak:8080"
+        mock_settings.keycloak_external_url = "http://localhost:8080"
         mock_settings.auth_server_nginx_marker_secret = "test-nginx-marker-secret-0123456789abcdef"
         with patch.object(nginx_service.nginx_template_path, "exists", return_value=True):
             with patch("builtins.open", mock_open(read_data=template_content)):
@@ -610,6 +620,9 @@ async def test_enabling_agent_changes_rendered_config_hash(
             mock_settings.a2a_reverse_proxy_enabled = True
             mock_settings.nginx_config_path = "/etc/nginx/conf.d/nginx_rev_proxy.conf"
             mock_settings.auth_server_url = "http://auth-server:8888"
+            mock_settings.registry_url = "https://gateway.example.com"
+            mock_settings.keycloak_url = "http://keycloak:8080"
+            mock_settings.keycloak_external_url = "http://localhost:8080"
             mock_settings.auth_server_nginx_marker_secret = (
                 "test-nginx-marker-secret-0123456789abcdef"
             )
@@ -943,6 +956,8 @@ def test_create_location_block_streamable_http(nginx_service):
     assert "auth_request_set $rl_limit $upstream_http_x_ratelimit_limit" in block
     assert "auth_request_set $rl_reset $upstream_http_x_ratelimit_reset" in block
     assert "auth_request_set $rl_retry $upstream_http_retry_after" in block
+    # Issue #2006: capture the JSON-RPC error body @forbidden_error returns.
+    assert "auth_request_set $mcp_error_body $upstream_http_x_mcp_error_body" in block
     assert "proxy_buffering off" in block
     assert "auth_request /validate" in block
     # Upstream timeouts derived from MCP_PROXY_TIMEOUT so long-running MCP tool
@@ -1254,40 +1269,6 @@ server {
                             assert str(parsed_keycloak.port) in written_content
 
 
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_generate_config_async_keycloak_default_port(
-    nginx_service, sample_servers, mock_health_service
-):
-    """Test Keycloak URL parsing with default port."""
-    template_content = """
-server {
-{{KEYCLOAK_SCHEME}}://{{KEYCLOAK_HOST}}:{{KEYCLOAK_PORT}}
-{{LOCATION_BLOCKS}}
-}
-"""
-
-    with patch.object(nginx_service.nginx_template_path, "exists", return_value=True):
-        with patch("builtins.open", mock_open(read_data=template_content)):
-            with patch("registry.health.service.health_service", mock_health_service):
-                mock_health_service.server_health_status = {}
-
-                with patch.object(nginx_service, "get_additional_server_names", return_value=""):
-                    with patch.object(nginx_service, "reload_nginx", return_value=True):
-                        env_values = {
-                            "AUTH_PROVIDER": "keycloak",
-                            "KEYCLOAK_URL": "http://keycloak",
-                            "NGINX_DISABLE_API_AUTH_REQUEST": "false",
-                        }
-                        with patch(
-                            "os.environ.get",
-                            side_effect=lambda key, default=None: env_values.get(key, default),
-                        ):
-                            result = await nginx_service.generate_config_async(sample_servers)
-
-                            assert result is True
-
-
 # =============================================================================
 # KEYCLOAK CONDITIONAL LOCATION TESTS
 # =============================================================================
@@ -1456,134 +1437,6 @@ server {
                             assert len(write_calls) > 0
                             written_content = write_calls[0][0][1]
                             assert "/keycloak/" not in written_content
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_generate_config_async_keycloak_https_default_port(
-    nginx_service, sample_servers, mock_health_service, mock_atomic_write
-):
-    """Test Keycloak URL parsing defaults to port 443 for HTTPS without explicit port."""
-    template_content = """
-server {
-    {{KEYCLOAK_SCHEME}}://{{KEYCLOAK_HOST}}:{{KEYCLOAK_PORT}}
-    {{LOCATION_BLOCKS}}
-}
-"""
-
-    env_values = {
-        "AUTH_PROVIDER": "keycloak",
-        "KEYCLOAK_URL": "https://keycloak.example.com",
-        "NGINX_DISABLE_API_AUTH_REQUEST": "false",
-    }
-
-    with patch.object(nginx_service.nginx_template_path, "exists", return_value=True):
-        with patch("builtins.open", mock_open(read_data=template_content)) as mock_file:
-            with patch("registry.health.service.health_service", mock_health_service):
-                mock_health_service.server_health_status = {}
-
-                with patch.object(nginx_service, "get_additional_server_names", return_value=""):
-                    with patch.object(nginx_service, "reload_nginx", return_value=True):
-                        with patch(
-                            "os.environ.get",
-                            side_effect=lambda key, default=None: env_values.get(key, default),
-                        ):
-                            result = await nginx_service.generate_config_async(sample_servers)
-
-                            assert result is True
-                            written_content = mock_atomic_write.call_args_list[0][0][1]
-                            assert "https" in written_content
-                            assert "443" in written_content
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_generate_config_async_keycloak_hostname_fallback(
-    nginx_service, sample_servers, mock_health_service, mock_atomic_write
-):
-    """Test Keycloak hostname fallback when hostname resolves to bare 'keycloak'."""
-    template_content = """
-server {
-    {{KEYCLOAK_SCHEME}}://{{KEYCLOAK_HOST}}:{{KEYCLOAK_PORT}}
-    {{LOCATION_BLOCKS}}
-}
-"""
-
-    env_values = {
-        "AUTH_PROVIDER": "keycloak",
-        "KEYCLOAK_URL": "http://keycloak:8080",
-        "NGINX_DISABLE_API_AUTH_REQUEST": "false",
-    }
-
-    with patch.object(nginx_service.nginx_template_path, "exists", return_value=True):
-        with patch("builtins.open", mock_open(read_data=template_content)) as mock_file:
-            with patch("registry.health.service.health_service", mock_health_service):
-                mock_health_service.server_health_status = {}
-
-                with patch.object(nginx_service, "get_additional_server_names", return_value=""):
-                    with patch.object(nginx_service, "reload_nginx", return_value=True):
-                        with patch(
-                            "os.environ.get",
-                            side_effect=lambda key, default=None: env_values.get(key, default),
-                        ):
-                            result = await nginx_service.generate_config_async(sample_servers)
-
-                            assert result is True
-                            written_content = mock_atomic_write.call_args_list[0][0][1]
-                            # Should still contain keycloak as the host (netloc fallback)
-                            assert "keycloak" in written_content
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_generate_config_async_keycloak_bad_port_preserves_https_scheme(
-    nginx_service, sample_servers, mock_health_service, mock_atomic_write
-):
-    """A malformed port in an https KEYCLOAK_URL must NOT silently downgrade to http.
-
-    Finding A regression guard: ``urlparse(...).port`` raises ValueError for an
-    out-of-range port. The old code caught that and reset the scheme to http,
-    which silently dropped the fail-closed proxy_ssl_verify block (no TLS
-    verification) for a config the operator INTENDED to be https. The fix parses
-    the scheme first and only falls back the PORT (to the scheme default),
-    keeping scheme=https so the renderer still emits verify-on.
-    """
-    template_content = """
-server {
-    proxy_pass {{KEYCLOAK_SCHEME}}://{{KEYCLOAK_HOST}}:{{KEYCLOAK_PORT}};
-    {{KEYCLOAK_PROXY_SSL}}
-    {{LOCATION_BLOCKS}}
-}
-"""
-
-    env_values = {
-        "AUTH_PROVIDER": "keycloak",
-        # Out-of-range port -> urlparse(...).port raises ValueError.
-        "KEYCLOAK_URL": "https://keycloak.example.com:99999",
-        "NGINX_DISABLE_API_AUTH_REQUEST": "false",
-    }
-
-    with patch.object(nginx_service.nginx_template_path, "exists", return_value=True):
-        with patch("builtins.open", mock_open(read_data=template_content)):
-            with patch("registry.health.service.health_service", mock_health_service):
-                mock_health_service.server_health_status = {}
-
-                with patch.object(nginx_service, "get_additional_server_names", return_value=""):
-                    with patch.object(nginx_service, "reload_nginx", return_value=True):
-                        with patch(
-                            "os.environ.get",
-                            side_effect=lambda key, default=None: env_values.get(key, default),
-                        ):
-                            result = await nginx_service.generate_config_async(sample_servers)
-
-                            assert result is True
-                            written_content = mock_atomic_write.call_args_list[0][0][1]
-                            # Scheme preserved as https (NOT downgraded to http),
-                            # port falls back to the https default 443, and the
-                            # fail-closed TLS block is still rendered.
-                            assert "https://keycloak.example.com:443" in written_content
-                            assert "proxy_ssl_verify on;" in written_content
-                            assert "proxy_ssl_verify off" not in written_content
 
 
 # =============================================================================
@@ -1863,7 +1716,10 @@ def test_registry_api_locations_forward_internal_token():
         n_protected = text.count("auth_request /validate;")
         assert n_protected > 0, f"{conf.name}: expected protected /api/ locations"
         # Marker set + token capture + token forward appear once per protected location.
-        assert text.count('set $registry_api_auth "1";') == n_protected, conf.name
+        # The nested OpenAPI MCP location inherits everything but `set`, so it
+        # restates the marker: one extra per nested block.
+        n_nested = text.count(OPENAPI_NESTED_LOCATION)
+        assert text.count('set $registry_api_auth "1";') == n_protected + n_nested, conf.name
         assert (
             text.count(
                 "auth_request_set $auth_internal_token_registry "
@@ -1877,6 +1733,52 @@ def test_registry_api_locations_forward_internal_token():
         ), conf.name
         # The shared /validate block forwards the marker (once per server block).
         assert "proxy_set_header X-Registry-Api-Auth $registry_api_auth;" in text, conf.name
+
+
+OPENAPI_NESTED_LOCATION: str = "location {{ROOT_PATH}}/api/openapi-servers {"
+
+
+def _nested_openapi_blocks(
+    text: str,
+) -> list[tuple[str, str]]:
+    """(enclosing /api/ block, nested block) for each nested OpenAPI MCP location."""
+    found = []
+    start = 0
+    while (i := text.find("    location {{ROOT_PATH}}/api/ {\n", start)) >= 0:
+        end = text.find("\n    }\n", i)
+        outer = text[i:end]
+        j = outer.find(OPENAPI_NESTED_LOCATION)
+        if j >= 0:
+            found.append((outer[:j], outer[j : outer.find("\n        }", j)]))
+        start = end
+    return found
+
+
+def test_openapi_upload_location_is_nested_in_every_api_block():
+    """The larger body limit for spec uploads lives only in a nested location that
+    inherits the parent's auth wiring. A proxy_set_header of its own would stop
+    that inheritance and drop the header clearing, so it must define none.
+    """
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    for name in ("nginx_rev_proxy_http_and_https.conf", "nginx_rev_proxy_http_only.conf"):
+        text = (repo_root / "docker" / name).read_text()
+        blocks = _nested_openapi_blocks(text)
+        assert len(blocks) == text.count("    location {{ROOT_PATH}}/api/ {\n"), name
+        assert len(blocks) == text.count(OPENAPI_NESTED_LOCATION), name
+        for outer, nested in blocks:
+            assert "auth_request /validate;" in outer, name
+            assert "client_max_body_size 8m;" in nested, name
+            assert 'set $registry_api_auth "1";' in nested, name
+            assert "proxy_pass http://127.0.0.1:7860/api/openapi-servers;" in nested, name
+            for inherited in ("proxy_set_header", "auth_request", "error_page", "limit_req"):
+                assert inherited not in nested, f"{name}: nested block overrides {inherited}"
+        # A trailing-slash prefix makes nginx 301 the bare list/create path
+        # (/api/openapi-servers) to a path the registry does not serve.
+        assert "location {{ROOT_PATH}}/api/openapi-servers/ {" not in text, name
+        # Every other API route keeps nginx's 1m default.
+        assert text.count("client_max_body_size 8m;") == len(blocks), name
 
 
 def _nginx_size(value: str) -> int:
@@ -1925,6 +1827,28 @@ def test_validate_locations_fit_the_registry_token():
             )
             clears = 'proxy_set_header X-Groups "";' in location
             assert forwards == clears, f"{name}: {location.splitlines()[0]}"
+
+
+def test_validate_locations_blank_the_client_cognito_headers():
+    """Every `location = /validate` block sends the auth server an empty
+    X-User-Pool-Id, X-Client-Id and X-Region, so no client value reaches it.
+
+    nginx passes the client's request headers on the auth subrequest unless the
+    location sets them, and these named the Cognito pool and client a removed
+    /validate fallback validated the bearer against.
+    """
+    for conf_path in (_HTTP_AND_HTTPS_CONF, _HTTP_ONLY_CONF):
+        name = conf_path.name
+        text = conf_path.read_text()
+        blocks = [
+            chunk.split("\n    }", 1)[0] for chunk in text.split("location = /validate {")[1:]
+        ]
+        assert blocks, f"{name}: no `location = /validate` block"
+        for block in blocks:
+            for header in ("X-User-Pool-Id", "X-Client-Id", "X-Region"):
+                assert f'proxy_set_header {header} "";' in block, (name, header)
+        for variable in ("$http_x_user_pool_id", "$http_x_client_id", "$http_x_region"):
+            assert variable not in text, (name, variable)
 
 
 @pytest.mark.unit
@@ -3265,3 +3189,214 @@ async def test_scheduler_writes_virtual_mappings_even_when_config_is_unchanged(
     commit.assert_awaited_once()
     write_and_validate.assert_not_called()
     reload_nginx.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_scheduler_skips_lock_and_fetch_when_nginx_updates_disabled(monkeypatch, tmp_path):
+    """When NGINX updates are disabled, _do_reload_if_changed must clear _dirty
+    and return before acquiring _flush_lock or querying the DB."""
+    from registry.core.nginx_service import NginxReloadScheduler
+
+    scheduler = NginxReloadScheduler(debounce_seconds=0.0, poll_external=False)
+    scheduler._dirty = True
+    live = tmp_path / "nginx_rev_proxy.conf"
+
+    disabled_settings = _scheduler_settings(live)
+    disabled_settings.nginx_updates_enabled = False
+    disabled_settings.deployment_mode.value = "registry-only"
+
+    fetch_mock = AsyncMock(return_value={})
+    render_mock = AsyncMock()
+    commit_mock = AsyncMock()
+
+    monkeypatch.setattr(nginx_module, "settings", disabled_settings)
+    monkeypatch.setattr(nginx_module, "_fetch_all_enabled_servers", fetch_mock)
+    monkeypatch.setattr(nginx_module.nginx_service, "render_config", render_mock)
+    monkeypatch.setattr(nginx_module.nginx_service, "_commit_virtual_server_mappings", commit_mock)
+
+    await scheduler._do_reload_if_changed()
+
+    assert scheduler._dirty is False
+    fetch_mock.assert_not_awaited()
+    render_mock.assert_not_awaited()
+    commit_mock.assert_not_awaited()
+
+
+def test_validate_skips_the_repeated_body_size_check():
+    """auth_request copies the parent's Content-Length into /validate. Without its
+    own `client_max_body_size 0`, nginx's 1m default turned every larger body that
+    the parent location allows into a 500. The location must stay internal, since
+    the parent location is what enforces the real limit.
+    """
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    for name in ("nginx_rev_proxy_http_and_https.conf", "nginx_rev_proxy_http_only.conf"):
+        text = (repo_root / "docker" / name).read_text()
+        blocks = text.split("    location = /validate {\n")[1:]
+        assert blocks, name
+        for block in blocks:
+            body = block[: block.find("\n    }\n")]
+            assert body.lstrip().startswith("internal;"), name
+            assert "client_max_body_size 0;" in body, name
+
+
+@pytest.mark.parametrize(
+    "realm",
+    [
+        "master",
+        "MASTER",
+        "",
+        "   ",
+        "mcp-gateway/ { return 200; } location /x",
+        "mcp-gateway;",
+        "../master",
+        "a" * 65,
+        None,
+    ],
+)
+def test_keycloak_realm_for_nginx_refuses_unsafe_or_master(realm) -> None:
+    """The realm becomes a location path and proxy_pass URI: refuse anything unsafe."""
+    with pytest.raises(ValueError):
+        nginx_module._resolve_keycloak_realm_for_nginx(realm)
+
+
+def test_keycloak_realm_for_nginx_accepts_gateway_realm() -> None:
+    """A normal realm name passes through unchanged (surrounding space trimmed)."""
+    assert nginx_module._resolve_keycloak_realm_for_nginx(" mcp-gateway ") == "mcp-gateway"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "keycloak:8080",
+        "ftp://keycloak.example.com",
+        "https://user:secret@keycloak.example.com",
+        "https://keycloak.example.com:99999",
+        "https://keycloak.example.com:0",
+        "https://keycloak.example.com/$host",
+        "https://keycloak.example.com/..",
+        "https://keycloak.example.com/a//b",
+        "https://keycloak.example.com/%2e%2e",
+        "https://keycloak.example.com?host=other.example",
+        "https://keycloak.example.com#other",
+        "https://keycloak.example.com/;return 200",
+        "https://keycloak.example.com\nreturn 200;",
+    ],
+)
+@pytest.mark.parametrize("setting", ["KEYCLOAK_URL", "KEYCLOAK_EXTERNAL_URL"])
+def test_keycloak_proxy_url_rejects_ambiguous_or_injectable_endpoints(url, setting):
+    with pytest.raises(ValueError):
+        nginx_module._parse_keycloak_proxy_url(url, setting)
+
+
+@pytest.mark.parametrize(
+    ("url", "host", "port", "path"),
+    [
+        ("http://keycloak:8080", "keycloak", 8080, ""),
+        ("https://sso.example.com:9443/keycloak/", "sso.example.com", 9443, "/keycloak"),
+        ("https://sso.example.com/identity/auth", "sso.example.com", None, "/identity/auth"),
+        ("http://[::1]:18080", "::1", 18080, ""),
+    ],
+)
+def test_keycloak_proxy_url_preserves_authority_and_base_path(url, host, port, path):
+    parsed = nginx_module._parse_keycloak_proxy_url(url, "KEYCLOAK_EXTERNAL_URL")
+    assert (parsed.hostname, parsed.port, parsed.path) == (host, port, path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["entra", "cognito", "okta", "auth0", "pingfederate"])
+@pytest.mark.parametrize("conf_path", [_HTTP_ONLY_CONF, _HTTP_AND_HTTPS_CONF])
+async def test_inactive_keycloak_configuration_cannot_block_other_idps(
+    provider, conf_path, nginx_service, sample_servers, mock_health_service, mock_atomic_write
+):
+    rendered = await _render_real_conf(
+        nginx_service,
+        sample_servers,
+        mock_health_service,
+        mock_atomic_write,
+        conf_path,
+        {
+            "AUTH_PROVIDER": provider,
+            "KEYCLOAK_URL": "not a URL",
+            "KEYCLOAK_EXTERNAL_URL": "https://invalid:99999",
+            "KEYCLOAK_REALM": "master",
+            "NGINX_DISABLE_API_AUTH_REQUEST": "false",
+        },
+    )
+    assert "location /realms/" not in rendered
+    assert "location /keycloak/" not in rendered
+    assert "location /resources/" not in rendered
+    assert "/oauth2/login/keycloak" not in rendered
+    assert "/oauth2/callback/keycloak" not in rendered
+    assert "location /oauth2/" in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["okta", "keycloak"])
+async def test_nginx_uses_resolved_provider_when_environment_is_unset(
+    provider, nginx_service, mock_health_service, mock_atomic_write
+):
+    nginx_module.settings.auth_provider = provider
+    rendered = await _render_real_conf(
+        nginx_service,
+        {},
+        mock_health_service,
+        mock_atomic_write,
+        _HTTP_ONLY_CONF,
+        {
+            "KEYCLOAK_URL": "http://external-keycloak:8080",
+            "KEYCLOAK_EXTERNAL_URL": "https://sso.example.com",
+            "NGINX_DISABLE_API_AUTH_REQUEST": "false",
+        },
+    )
+    assert ("location /keycloak/" in rendered) is (provider == "keycloak")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["KEYCLOAK_URL", "KEYCLOAK_EXTERNAL_URL"])
+async def test_invalid_active_keycloak_endpoint_does_not_replace_live_config(
+    setting, nginx_service, sample_servers, mock_health_service, mock_atomic_write
+):
+    environment = {
+        "AUTH_PROVIDER": "keycloak",
+        "KEYCLOAK_URL": "http://keycloak:8080",
+        "KEYCLOAK_EXTERNAL_URL": "https://login.example.com",
+        setting: "https://login.example.com:99999",
+    }
+    with (
+        patch.object(nginx_service.nginx_template_path, "exists", return_value=True),
+        patch("builtins.open", mock_open(read_data=_HTTP_ONLY_CONF.read_text())),
+        patch("registry.health.service.health_service", mock_health_service),
+        patch.object(nginx_service, "get_additional_server_names", return_value=""),
+        patch(
+            "os.environ.get", side_effect=lambda key, default=None: environment.get(key, default)
+        ),
+    ):
+        assert await nginx_service.generate_config_async(sample_servers) is False
+    mock_atomic_write.assert_not_called()
+
+
+@pytest.mark.parametrize("conf_path", [_HTTP_ONLY_CONF, _HTTP_AND_HTTPS_CONF])
+@pytest.mark.parametrize(
+    ("prefix", "root_path"),
+    [
+        ("/resources", ""),
+        ("/keycloak/resources", ""),
+        ("/realms/mcp-gateway", ""),
+        ("/api", ""),
+        ("/identity", "/identity"),
+        ("/identity/api", "/identity"),
+    ],
+)
+def test_keycloak_canonical_prefix_cannot_replace_gateway_namespace(conf_path, prefix, root_path):
+    template = conf_path.read_text().replace("{{ROOT_PATH}}", root_path)
+    with pytest.raises(ValueError, match="conflicts with an existing gateway route"):
+        nginx_module._render_keycloak_proxy_config(
+            template,
+            "http://keycloak:8080",
+            f"https://gateway.example.com{prefix}",
+            "mcp-gateway",
+        )

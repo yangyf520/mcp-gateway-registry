@@ -10,9 +10,11 @@ that applies to all tests.
 # =============================================================================
 # This must run FIRST to avoid permission errors when nginx_service is imported
 
+import atexit
 import errno
 import os
 import re
+import shutil
 import uuid
 
 _original_stat = os.stat
@@ -248,6 +250,17 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-for-testing-only-do-not-use
 os.environ.setdefault(
     "AUTH_SERVER_NGINX_MARKER_SECRET", "test-marker-secret-for-testing-only-do-not-use"
 )
+
+# Application log files go to a per-process temp directory, never the host's
+# /var/log/containers/ai-registry. Services configure logging at import time
+# (servers/mcpgw/server.py calls setup_mcpgw_logging(), which reads APP_LOG_DIR
+# from the environment), so this has to be set before collection imports them.
+# Without it a test run on a host where that directory is writable appended
+# every later test's log records to the real ai-registry-tools.log. Assigned,
+# not setdefault, so a developer's own APP_LOG_DIR cannot point tests there.
+_TEST_APP_LOG_DIR: str = tempfile.mkdtemp(prefix="pytest-app-logs-")
+os.environ["APP_LOG_DIR"] = _TEST_APP_LOG_DIR
+atexit.register(shutil.rmtree, _TEST_APP_LOG_DIR, ignore_errors=True)
 
 # SSRF guard allowlist for tests: fixtures register proxy_pass_url / agent URLs
 # on localhost and Docker-service hostnames. Allowlisting them lets the guard
@@ -634,6 +647,32 @@ def _reset_url_guard_allowlist_caches():
         url_guard._proxy_allowlist.cache_clear()
         url_guard._skill_allowlist.cache_clear()
         url_guard._builtin_airegistry_tools_allowlist.cache_clear()
+
+    _clear()
+    try:
+        yield
+    finally:
+        _clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_shared_jwks_cache():
+    """Clear the class-level JWKS and discovery caches on AuthProvider around every test.
+
+    The cache is keyed by jwks_url and shared across provider instances, and
+    tests reuse the same fake IdP URLs, so a JWKS (or a kid-miss refresh
+    timestamp) cached by one test would leak into the next on the same xdist
+    worker. Tests import the providers as both ``auth_server.providers.base``
+    and ``providers.base``, which are two separate module objects, so clear
+    whichever copies are loaded rather than importing either.
+    """
+
+    def _clear() -> None:
+        for name in ("auth_server.providers.base", "providers.base"):
+            module = sys.modules.get(name)
+            if module is not None:
+                module.AuthProvider._clear_shared_jwks_cache()
+                module.AuthProvider._clear_shared_discovery_cache()
 
     _clear()
     try:

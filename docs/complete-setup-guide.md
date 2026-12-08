@@ -249,13 +249,9 @@ KEYCLOAK_REALM=mcp-gateway
 KEYCLOAK_CLIENT_ID=mcp-gateway-client
 
 # Session Cookie Security Configuration
-# CRITICAL: These settings must match your deployment environment
-
-# For LOCAL DEVELOPMENT (accessing via http://localhost):
-SESSION_COOKIE_SECURE=false  # MUST be false for HTTP access
-
-# For PRODUCTION with HTTPS (accessing via https://your-domain.com):
-# SESSION_COOKIE_SECURE=true  # Uncomment and set to true
+# The default true works for http://localhost and for HTTPS: the cookie is
+# Secure on HTTPS and never Secure on plain HTTP.
+SESSION_COOKIE_SECURE=true
 
 # Cookie domain (leave empty for most deployments)
 SESSION_COOKIE_DOMAIN=  # Empty = cookie scoped to exact host only
@@ -266,8 +262,7 @@ SESSION_COOKIE_DOMAIN=  # Empty = cookie scoped to exact host only
 **Important**:
 - Remember the passwords you set here - you'll need to use the same ones in Step 5!
 - **CRITICAL**: `KEYCLOAK_ADMIN_PASSWORD` and `INITIAL_ADMIN_PASSWORD` MUST be set to the same value. See Step 5 for details about why this is important.
-- **SESSION_COOKIE_SECURE**: For local development (HTTP), this MUST be `false`. Setting it to `true` will cause login to fail because cookies with `secure=true` are only sent over HTTPS connections.
-- For production deployments with HTTPS, change `SESSION_COOKIE_SECURE=true` before starting services.
+- **SESSION_COOKIE_SECURE**: Leave it at `true`. The gateway marks the session cookie Secure only on HTTPS requests, so a local login over plain HTTP still works.
 
 ### Download Required Embeddings Model
 
@@ -306,7 +301,7 @@ The steps above cover the minimum to boot a local Keycloak stack. This subsectio
 
 | Parameter | Why set it | Default without it |
 |-----------|------------|--------------------|
-| `SESSION_COOKIE_SECURE=true` | Required for any HTTPS/production deployment. | `false` in the example (local HTTP only). |
+| `SESSION_COOKIE_SECURE=true` | Keeps the session cookie off plain HTTP for any HTTPS deployment. | `true`, the application default and the value in `.env.example`. |
 | `TRUSTED_REAL_IP_CIDRS` | Behind an ALB/CloudFront, lets nginx recover the real client IP. | Audit client-IP and per-IP rate limits collapse to the load balancer's IP. Terraform auto-sets it to the VPC CIDR. |
 | `TRUSTED_PROXY_HOPS` | Must match your reverse-proxy depth (e.g. `2` for CloudFront + ALB). | `1`; wrong depth means the trusted-hop selection is wrong. |
 | `OAUTH2_ALLOWED_REDIRECT_URIS` | Exact-match allowlist of login/logout redirect URIs (open-redirect defense). | Falls back to a weaker cookie-domain heuristic that can admit attacker-controlled subdomains. |
@@ -384,7 +379,7 @@ docker compose ps
 
 # Monitor logs to see when Keycloak is ready
 docker compose logs -f keycloak
-# Wait for message: "Keycloak 25.x.x started in xxxms"
+# Wait for message: "Keycloak 26.x.x started in xxxms"
 # Press Ctrl+C to exit logs when you see this message
 ```
 
@@ -568,6 +563,45 @@ http://localhost:8080
 You should see the Keycloak login page. You can log in with:
 - Username: `admin`
 - Password: The `KEYCLOAK_ADMIN_PASSWORD` you set earlier
+
+### Upgrading an Existing Keycloak 25.0 Deployment to 26.8.2
+
+> Upgrading to release 1.40.0 also changes Keycloak client registration. Follow [Upgrading to 1.40.0](upgrade-to-1.40.0.md) for the full sequence; this section covers only the Keycloak version change.
+
+Docker Compose and Podman Compose already run the official `postgres:16-alpine` image on the `keycloak_db_data` volume, so upgrading Keycloak from `25.0` to `26.8.2` preserves your existing realm, users, groups, and clients in place. Keycloak 26 applies a one-way Liquibase schema migration on first boot, so always back up PostgreSQL before starting the new container:
+
+1. **Back up the Keycloak PostgreSQL database** (keep the stack running or leave `keycloak-db` up):
+
+   ```bash
+   # Docker Compose
+   docker compose exec -T keycloak-db \
+     pg_dump -U keycloak -d keycloak -Fc > keycloak-db-kc25-backup.dump
+
+   # Podman Compose
+   podman exec mcp-gateway-registry-keycloak-db-1 \
+     pg_dump -U keycloak -d keycloak -Fc > keycloak-db-kc25-backup.dump
+   ```
+
+2. **Pull the updated repository and restart without removing volumes** (do **not** pass `-v` to `down`, which deletes `keycloak_db_data`):
+
+   ```bash
+   # Docker Compose
+   docker compose up -d keycloak
+
+   # Podman Compose (or run ./build_and_run.sh --podman for the full stack)
+   podman compose -f docker-compose.podman.yml up -d keycloak
+   ```
+
+3. **Wait for the automatic 25 to 26 database migration and verify**:
+
+   ```bash
+   # Docker Compose (port 8080) or Podman Compose (port 18080)
+   curl -sf http://localhost:8080/realms/mcp-gateway/.well-known/openid-configuration | head -c 300
+   ```
+
+4. **Rollback (if needed):** Stop `keycloak`, drop and recreate the `keycloak` database in `keycloak-db`, restore `keycloak-db-kc25-backup.dump` with `pg_restore -U keycloak -d keycloak --clean --if-exists`, and set `KEYCLOAK_VERSION=25.0` in `.env` before starting `keycloak` again.
+
+*(For Kubernetes / Helm deployments migrating from the legacy Bitnami Keycloak chart, follow the dedicated cutover runbook in [charts/mcp-gateway-registry-stack/README.md](../charts/mcp-gateway-registry-stack/README.md#keycloak-database-cutover).)*
 
 ---
 
@@ -1055,7 +1089,7 @@ docker-compose restart keycloak
 
 #### Login Redirects Back to Login Page
 
-**Most Common Cause**: Incorrect `SESSION_COOKIE_SECURE` setting
+**Common causes**: `SESSION_COOKIE_HOST_PREFIX=true` on plain HTTP, or a `SECRET_KEY` or `SESSION_COOKIE_NAME` that differs between the registry and the auth server. `SESSION_COOKIE_SECURE` does not cause this: the gateway never marks the cookie Secure on plain HTTP.
 
 **Symptoms**:
 - You enter username/password
@@ -1065,20 +1099,15 @@ docker-compose restart keycloak
 **Solution**:
 1. Check your `.env` file:
    ```bash
-   grep SESSION_COOKIE_SECURE .env
+   grep -E 'SESSION_COOKIE_HOST_PREFIX|SESSION_COOKIE_NAME' .env
    ```
 
-2. **For localhost (HTTP) access**:
+2. **For localhost (HTTP) access**, turn the prefix off:
    ```bash
-   # MUST be false
-   SESSION_COOKIE_SECURE=false
+   SESSION_COOKIE_HOST_PREFIX=false
    ```
 
-3. **For HTTPS access**:
-   ```bash
-   # MUST be true
-   SESSION_COOKIE_SECURE=true
-   ```
+3. **Make the shared values agree**: the registry and the auth server need the same `SECRET_KEY` and `SESSION_COOKIE_NAME`.
 
 4. **Verify in browser dev tools**:
    - Open browser dev tools (F12)
@@ -1094,7 +1123,7 @@ docker-compose restart keycloak
    docker compose up -d
    ```
 
-**Why this happens**: Cookies with `secure=true` are ONLY sent over HTTPS connections. If you access via HTTP (like `http://localhost`), the browser will reject the cookie and login will fail.
+**Why this happens**: A browser keeps a `__Host-` cookie only when it arrives Secure over HTTPS, so over `http://localhost` it drops the session cookie. A service whose `SECRET_KEY` or `SESSION_COOKIE_NAME` differs cannot read the cookie the other one set.
 
 #### Authentication Issues
 ```bash
@@ -1252,9 +1281,11 @@ AUTH_SERVER_EXTERNAL_URL=https://mcpgateway.mycorp.com
 # 3. Keycloak External URL - Replace with your custom domain
 KEYCLOAK_EXTERNAL_URL=https://mcpgateway.mycorp.com
 
-# 4. Keycloak Admin URL - Replace with your custom domain
-KEYCLOAK_ADMIN_URL=https://mcpgateway.mycorp.com
+# 4. Keycloak Admin URL - Keep setup on the private Compose listener
+KEYCLOAK_ADMIN_URL=http://localhost:8080
 ```
+
+Run setup on the Compose host through its loopback-published Keycloak port. The registry's public URL serves the configured realm and login resources; it refuses Keycloak admin and master-realm paths. For a remote deployment, use its restricted administrator endpoint or a trusted tunnel, not the registry's public domain. See the deployment guide for that topology.
 
 ### Parameters to KEEP UNCHANGED
 

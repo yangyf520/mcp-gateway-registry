@@ -351,9 +351,7 @@ class EntraIdProvider(AuthProvider):
         )
         self.application_id_uri = raw_app_id_uri.rstrip("/") if raw_app_id_uri else None
 
-        # JWKS cache
-        self._jwks_cache: dict[str, Any] | None = None
-        self._jwks_cache_time: float = 0
+        # JWKS cache TTL. The cache itself is shared per jwks_url on AuthProvider.
         self._jwks_cache_ttl: int = 3600  # 1 hour
 
         # The fetch endpoint can be a private TLS reverse proxy; the OAuth
@@ -599,9 +597,6 @@ class EntraIdProvider(AuthProvider):
             except Exception as e:
                 logger.debug(f"Not a self-signed token: {e}")
 
-            # Get JWKS for validation
-            jwks = self.get_jwks()
-
             # Decode token header to get key ID
             unverified_header = jwt.get_unverified_header(token)
             kid = unverified_header.get("kid")
@@ -609,15 +604,8 @@ class EntraIdProvider(AuthProvider):
             if not kid:
                 raise ValueError("Token missing 'kid' in header")
 
-            # Find matching key
-            signing_key = None
-            for key in jwks.get("keys", []):
-                if key.get("kid") == kid:
-                    from jwt import PyJWK
-
-                    signing_key = PyJWK(key).key
-                    break
-
+            # Find the matching key; refetches the JWKS once if the IdP rotated keys
+            signing_key = self._find_jwks_signing_key(kid)
             if not signing_key:
                 raise ValueError(f"No matching key found for kid: {kid}")
 
@@ -660,10 +648,9 @@ class EntraIdProvider(AuthProvider):
             # Extract group memberships. M2M tokens carry them in 'roles',
             # user tokens in 'groups'. Whichever applies, the claim is strictly
             # validated as a JSON array of strings.
-            raw_groups = claims.get("groups")
-            if not raw_groups and "roles" in claims:
-                raw_groups = claims.get("roles")
-            groups = normalize_groups_claim(raw_groups, source="entra groups")
+            groups = normalize_groups_claim(claims.get("groups"), source="entra groups")
+            if not groups:
+                groups = normalize_groups_claim(claims.get("roles"), source="entra roles")
 
             scopes = _delegated_scopes(claims)
             return {
@@ -960,7 +947,7 @@ class EntraIdProvider(AuthProvider):
             # nginx closes /validate at ten seconds; cap the whole OBO and
             # paginated Graph chain to leave room for scope mapping and signing.
             async with asyncio.timeout(GRAPH_GROUP_LOOKUP_TIMEOUT_SECONDS):
-                graph_token = await obo_exchange(
+                graph_token, _ = await obo_exchange(
                     idp_provider,
                     subject_token=access_token,
                     target_audience=graph_resource,
@@ -1417,7 +1404,9 @@ class EntraIdProvider(AuthProvider):
         Args:
             client_id: Optional client ID (uses default if not provided)
             client_secret: Optional client secret (uses default if not provided)
-            scope: Optional scope for the token (defaults to .default)
+            scope: Optional scope for the token. Defaults to the configured
+                Application ID URI for this gateway app or ``api://<client_id>``
+                for another app, followed by ``/.default``.
 
         Returns:
             Dictionary containing token response:
@@ -1431,9 +1420,15 @@ class EntraIdProvider(AuthProvider):
         try:
             logger.debug("Requesting M2M token using client credentials")
 
-            # Default scope for Entra ID M2M tokens
+            # Use the gateway's registered resource, which may not be api://<client_id>.
+            # A different client ID must not inherit this gateway's Application ID URI.
             if not scope:
-                scope = f"api://{client_id or self.client_id}/.default"
+                resource = (
+                    self.application_id_uri
+                    if self.application_id_uri and (not client_id or client_id == self.client_id)
+                    else f"api://{client_id or self.client_id}"
+                )
+                scope = f"{resource}/.default"
 
             data = {
                 "grant_type": "client_credentials",

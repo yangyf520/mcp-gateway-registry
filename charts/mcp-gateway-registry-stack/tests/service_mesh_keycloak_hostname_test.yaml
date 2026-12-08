@@ -1,0 +1,26 @@
+suite: Keycloak public hostname pinned under the service mesh
+templates:
+  - templates/servicemesh-keycloak-hostname.yaml
+  - templates/oauth-provider-secret.yaml
+release:
+  name: rel
+  namespace: default
+tests:
+  - it: is not rendered for the official-image Keycloak chart
+    template: templates/servicemesh-keycloak-hostname.yaml
+    set:
+      global.serviceMesh.enabled: true
+      global.domain: example.com
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: KEYCLOAK_EXTERNAL_URL uses the expected public host (drift guard)
+    template: templates/oauth-provider-secret.yaml
+    set:
+      global.domain: example.com
+    asserts:
+      - equal:
+          path: data.KEYCLOAK_EXTERNAL_URL
+          value: https://mcpregistry.example.com
+          decodeBase64: true

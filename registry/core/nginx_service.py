@@ -10,27 +10,48 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 import httpx
 
+from registry.auth.openapi_mcp_sync import ADMISSION_HEADER
 from registry.auth.proxied_token import _api_auth_request_enabled
 from registry.auth.resource_binding import INVALID_VERSION_SENTINEL
 from registry.common.log_redaction import redact_url
+from registry.common.mcp_apps_ui_domain import (
+    claude_ui_domain,
+    gateway_public_origins,
+)
+from registry.common.request_origin import origin_of_url
 from registry.constants import (
     REGISTRY_CONSTANTS,
     RESERVED_CUSTOM_HEADER_NAMES,
     DeploymentType,
     HealthStatus,
 )
+from registry.core.mcp_apps import (
+    count_mcp_app_tools,
+    stored_ui_resource_uri,
+)
 from registry.egress_auth.upstream_binding import registered_versions, selected_upstream
 from registry.exceptions import UrlValidationError
 from registry.schemas.proxy_mixin import _assert_egress_allowed, build_proxy_client_path
 from registry.utils.path_utils import make_version_id
+from registry.utils.tool_annotations import stored_tool_metadata
+from registry.utils.tool_schema import (
+    mcp_input_schema as _ensure_mcp_compliant_schema,
+)
 from registry.utils.tool_schema import stored_input_schema
-from registry.utils.url_guard import validate_proxy_pass_url, validate_server_path
+from registry.utils.url_guard import (
+    is_builtin_airegistry_tools_target,
+    validate_proxy_pass_url,
+    validate_server_path,
+)
 
-from .config import settings
+from .config import (
+    Settings,
+    settings,
+)
 from .metrics import (
     GATEWAY_GENERIC_BLOCKS_DROPPED,
     NGINX_CONFIG_WRITES,
@@ -81,9 +102,6 @@ def _virtual_config_generation(
 # exists yet. Subsequent writes preserve whatever mode the destination
 # currently has so an operator's chmod isn't silently reverted.
 DEFAULT_NGINX_CONFIG_MODE: int = 0o644
-
-# JSON Schema keywords that hold reusable definitions (2020-12 and draft-07).
-SCHEMA_DEFINITION_KEYS: tuple[str, ...] = ("$defs", "definitions")
 
 # Route prefix under which enabled A2A agents are reverse-proxied through the
 # gateway. An agent registered at path "/flight-booking-agent" is
@@ -169,6 +187,25 @@ _VS_BACKEND_RESET_IDENTITY_HEADERS: frozenset[str] = frozenset({"x-user", "x-use
 _VS_BACKEND_STRIPPED_HEADERS: frozenset[str] = (
     RESERVED_CUSTOM_HEADER_NAMES - _VS_BACKEND_FRAMING_HEADERS - _VS_BACKEND_RESET_IDENTITY_HEADERS
 )
+# Every virtual backend location proxies to the auth server's /mcp-proxy hop,
+# which strips the caller's credentials itself (_forward_headers) and needs them
+# to do its job: the OBO exchange reads the ingress bearer, and the built-in
+# registry tools get it relayed. The signed hop token and the registration
+# headers this location sets are its inputs. Every other reserved header is
+# cleared here, so the hop cannot relay it to a registrant's backend.
+_VS_MCP_PROXY_HOP_INPUT_HEADERS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "x-authorization",
+        "x-internal-token",
+        "x-registered-server-path",
+        "x-registered-route-mode",
+        "x-upstream-url",
+    }
+)
+_VS_MCP_PROXY_CLEARED_HEADERS: frozenset[str] = (
+    _VS_BACKEND_STRIPPED_HEADERS - _VS_MCP_PROXY_HOP_INPUT_HEADERS
+)
 
 
 # Headroom added on top of the auth-server mcp-proxy hop's own upstream timeout
@@ -244,6 +281,29 @@ _KEYCLOAK_CA_BUNDLE_DEFAULT: str = "/etc/nginx/certs/keycloak-ca.pem"
 # Depth of the certificate chain nginx will verify for an IdP upstream.
 # 2 accommodates a leaf signed by an intermediate under the supplied root.
 _IDP_SSL_VERIFY_DEPTH: int = 2
+
+
+def _mcp_connector_origin() -> str:
+    """Return the public origin nginx joins with $request_uri for MCP Apps.
+
+    The registry's REGISTRY_URL is public on every deployment surface, while
+    the auth server's may name an internal Helm service, so nginx builds the
+    connector URL from the registry's value. When REGISTRY_URL is not set the
+    field still holds its built-in default (http://localhost:8000), which no
+    client connects to; return nothing then, so the gateway leaves the page's
+    ui.domain alone instead of rewriting it to the hash of a localhost URL.
+
+    Returns:
+        An origin such as "https://gateway.example.com", or "" when
+        REGISTRY_URL is unset or is not an absolute http or https URL.
+    """
+    registry_url = settings.registry_url
+    if registry_url == Settings.model_fields["registry_url"].default:
+        return ""
+    if not origin_of_url(registry_url):
+        return ""
+    parsed = urlparse(registry_url)
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def _resolve_ca_bundle(
@@ -397,8 +457,9 @@ def _render_keycloak_proxy_ssl(
     """Render the ``{{KEYCLOAK_PROXY_SSL}}`` directive block (fail closed).
 
     Thin wrapper over :func:`_render_idp_proxy_ssl` for the Keycloak
-    reverse-proxy locations (``/keycloak/``, ``/realms/``, ``/resources/``) that
-    carry Keycloak's JWKS, token, and OIDC discovery traffic. The shipped default
+    reverse-proxy locations (``/realms/<realm>/``, ``/keycloak/realms/<realm>/``,
+    ``/resources/``) that carry Keycloak's JWKS, token, and OIDC discovery
+    traffic. The shipped default
     upstream is in-cluster ``http://keycloak:8080`` (plaintext, no verification
     to perform), but when an operator points ``KEYCLOAK_URL`` at an https endpoint
     this enforces ``proxy_ssl_verify on`` with a trusted CA bundle and
@@ -420,6 +481,150 @@ def _render_keycloak_proxy_ssl(
         host=keycloak_host,
         ca_bundle=_resolve_keycloak_ca_bundle(),
     )
+
+
+# Keycloak realm names accepted into the nginx config. The realm becomes part of
+# a location path and a proxy_pass URI, so anything outside this set could
+# change the directive. Keycloak allows more characters; a realm outside this
+# set is refused rather than escaped.
+_KEYCLOAK_REALM_SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def _resolve_keycloak_realm_for_nginx(
+    realm: str | None,
+) -> str:
+    """Return the gateway realm name to render into the Keycloak locations.
+
+    nginx proxies only ``/realms/<realm>/`` (plus Keycloak's static
+    ``/resources/``); every other Keycloak path returns 404. ``master`` is
+    refused because it holds the Keycloak admin account and must never be the
+    gateway realm.
+
+    Args:
+        realm: The configured realm (the ``KEYCLOAK_REALM`` environment variable).
+
+    Returns:
+        The validated realm name.
+
+    Raises:
+        ValueError: If the realm is empty, not in the safe character set, or
+            ``master``. Config generation fails closed on this error.
+    """
+    value = realm.strip() if isinstance(realm, str) else ""
+    if not _KEYCLOAK_REALM_SAFE.match(value):
+        raise ValueError(
+            f"KEYCLOAK_REALM {value!r} is not a valid gateway realm for the nginx "
+            "config: use letters, digits, '-' or '_' (max 64 characters)"
+        )
+    if value.lower() == "master":
+        raise ValueError(
+            "KEYCLOAK_REALM must not be 'master': the master realm holds the "
+            "Keycloak admin account and is never proxied by the gateway"
+        )
+    return value
+
+
+def _parse_keycloak_proxy_url(value: str, setting: str) -> ParseResult:
+    """Validate a configured URL before interpolating it into nginx directives."""
+    if not value or re.search(r"[\s\\\"'${};]", value):
+        raise ValueError(f"{setting} must be an absolute HTTP(S) URL without nginx metacharacters")
+    parsed = urlparse(value)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.params
+        or not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", parsed.netloc)
+    ):
+        raise ValueError(f"{setting} must be an absolute HTTP(S) URL without credentials or query")
+    # Accessing .port also rejects invalid/out-of-range ports, rather than
+    # silently connecting to a different endpoint.
+    if parsed.port == 0:
+        raise ValueError(f"{setting} port must be between 1 and 65535")
+    path = parsed.path.rstrip("/")
+    if path and (
+        not re.fullmatch(r"(?:/[A-Za-z0-9._~-]+)+", path)
+        or any(segment in {".", ".."} for segment in path.split("/"))
+    ):
+        raise ValueError(f"{setting} path must contain only literal URL path segments")
+    return parsed._replace(path=path)
+
+
+def _render_keycloak_proxy_config(
+    template: str,
+    upstream_url: str,
+    external_url: str,
+    realm: str,
+) -> str:
+    """Pin public origin and preserve root/alias routes for a Keycloak base path."""
+    upstream = _parse_keycloak_proxy_url(upstream_url, "KEYCLOAK_URL")
+    public = _parse_keycloak_proxy_url(external_url, "KEYCLOAK_EXTERNAL_URL")
+    realm = _resolve_keycloak_realm_for_nginx(realm)
+    upstream_host = upstream.hostname
+    if upstream_host is None:
+        raise ValueError("KEYCLOAK_URL must include a hostname")
+
+    if public.path and public.path != "/keycloak":
+        # A canonical prefix cannot take over an existing gateway namespace.
+        # Check both ancestors and children, including ROOT_PATH-expanded and
+        # generated locations. /keycloak is the dedicated supported alias.
+        claimed_paths = {"/keycloak/"}
+        for location in re.finditer(
+            r"^\s*location\s+(?:(?:=|\^~)\s+)?(\S+)\s+\{",
+            template,
+            re.MULTILINE,
+        ):
+            path = location.group(1).replace("{{KEYCLOAK_REALM}}", realm)
+            if path.startswith("/") and path != "/":
+                claimed_paths.add(path.rstrip("/") + "/")
+        public_path = public.path + "/"
+        if any(
+            public_path.startswith(path) or path.startswith(public_path) for path in claimed_paths
+        ):
+            raise ValueError(
+                "KEYCLOAK_EXTERNAL_URL path conflicts with an existing gateway route; "
+                "use the root, /keycloak, or an unused path prefix"
+            )
+
+    # Reuse the actual location bodies so prefix routes have exactly the same
+    # TLS verification, headers and buffers as their root equivalents.
+    prefixes = {"/keycloak", public.path} - {""}
+    extra_locations = []
+    for prefix in sorted(prefixes):
+        if prefix != "/keycloak":
+            extra_locations.append(f"location {prefix}/ {{ return 404; }}")
+        for route in ("/realms/{{KEYCLOAK_REALM}}/", "/resources/"):
+            if prefix == "/keycloak" and route.startswith("/realms/"):
+                continue  # This alias is already present in both templates.
+            block = re.search(
+                r"    location " + re.escape(route) + r" \{\n.*?\n    \}",
+                template,
+                re.DOTALL,
+            )
+            if block:
+                extra_locations.append(
+                    block.group(0)
+                    .strip()
+                    .replace(f"location {route}", f"location {prefix}{route}", 1)
+                )
+    template = template.replace("{{KEYCLOAK_PREFIX_LOCATIONS}}", "\n\n    ".join(extra_locations))
+    replacements = {
+        "KEYCLOAK_SCHEME": upstream.scheme,
+        "KEYCLOAK_HOST": f"[{upstream_host}]" if ":" in upstream_host else upstream_host,
+        "KEYCLOAK_PORT": str(upstream.port or (443 if upstream.scheme == "https" else 80)),
+        "KEYCLOAK_UPSTREAM_PATH": upstream.path,
+        "KEYCLOAK_REALM": realm,
+        "KEYCLOAK_PUBLIC_AUTHORITY": public.netloc,
+        "KEYCLOAK_PUBLIC_SCHEME": public.scheme,
+        "KEYCLOAK_PUBLIC_PORT": str(public.port or (443 if public.scheme == "https" else 80)),
+        "KEYCLOAK_PROXY_SSL": _render_keycloak_proxy_ssl(upstream.scheme, upstream_host),
+    }
+    for name, value in replacements.items():
+        template = template.replace("{{" + name + "}}", value)
+    return template
 
 
 def _resolve_mcp_proxy_read_timeout_seconds() -> int:
@@ -620,20 +825,70 @@ def _render_real_ip_config() -> str:
     return "\n".join(lines)
 
 
-def _vs_backend_header_clears(
+def _virtual_mcp_app_ui_domains(
+    virtual_server_path: str,
+) -> dict[str, list[str]]:
+    """The Claude ui.domain each connector path of a virtual server must declare.
+
+    An MCP App backend computes ``_meta.ui.domain`` from its own URL, but the
+    client connected to the virtual server, so Claude refuses the page. The
+    auth server corrects this on direct routes; a virtual server's backend hop
+    does not pass through it, and the Lua router has no SHA-256. So the
+    registry computes the values here and the router replaces the backend's on
+    ``resources/read`` (see registry/common/mcp_apps_ui_domain.py).
+
+    Returns:
+        ``{request path: [domain for the preferred public origin, then one per
+        other configured origin]}``, for the paths a client can connect at. An
+        empty dict when no public origin is configured.
+    """
+    origins = gateway_public_origins()
+    if not origins:
+        return {}
+    root_path = os.environ.get("ROOT_PATH", "").rstrip("/")
+    base = root_path + "/" + virtual_server_path.strip("/")
+    paths = [base, base + "/", base + "/mcp", base + "/mcp/"]
+    return {path: [claude_ui_domain(origin + path) for origin in origins] for path in paths}
+
+
+def _openapi_admission_directive(
+    entity_path: str | None,
+    registered_target: str | None,
+    destination_url: str | None = None,
     indent: str = "        ",
 ) -> str:
-    """Return the nginx directives that clear every stripped header.
+    """The one nginx line that sets or clears the OpenAPI MCP admission marker.
+
+    An OpenAPI MCP server's own location sends its slug's marker, which the
+    openapi-mcp container requires on every hub call (issue #2022). Every other
+    MCP location sends it empty, so nginx drops a client-supplied copy. The
+    value is a hex digest, so it needs no escaping.
+    """
+    from ..services.openapi_ownership import admission_headers
+
+    marker = admission_headers(entity_path, registered_target, destination_url).get(
+        ADMISSION_HEADER, ""
+    )
+    return f'{indent}proxy_set_header {ADMISSION_HEADER} "{marker}";'
+
+
+def _vs_backend_header_clears(
+    indent: str = "        ",
+    names: frozenset[str] = _VS_MCP_PROXY_CLEARED_HEADERS,
+) -> str:
+    """Return the nginx directives that clear every header in ``names``.
 
     Args:
         indent: Leading whitespace for each directive inside the location block.
+        names: Lower-case header names to clear; the virtual backend hop's set
+            by default.
 
     Returns:
-        One ``proxy_set_header <Name> "";`` line per header in
-        ``_VS_BACKEND_STRIPPED_HEADERS``, sorted so the rendered config is stable.
+        One ``proxy_set_header <Name> "";`` line per header, sorted so the
+        rendered config is stable.
     """
     lines = []
-    for name in sorted(_VS_BACKEND_STRIPPED_HEADERS):
+    for name in sorted(names):
         canonical = "-".join(part.capitalize() for part in name.split("-"))
         lines.append(f'{indent}proxy_set_header {canonical} "";')
     return "\n".join(lines)
@@ -661,6 +916,67 @@ def _virtual_backend_is_routable(
         return False
     health_key = active.get("path") or base_path
     return HealthStatus.is_healthy(_server_health_status(health_key))
+
+
+def _virtual_backend_is_brokered(
+    egress_mode: str,
+    base_path: str,
+    proxy_pass_url: str | None,
+) -> bool:
+    """Return True when the MCP proxy supplies this virtual backend's credential.
+
+    Every virtual backend is routed through the auth-server MCP proxy, so one
+    pinned client makes every backend connection. Only these backends get a
+    credential there: an egress-brokered backend has the user's upstream
+    credential vended and injected, and the bundled airegistry-tools server is
+    the one target the proxy relays the caller's ingress bearer to (issue #1266),
+    which mcpgw uses to call the registry API as the user (issue #2060). The
+    built-in match is exact on entity type, path and registered target, so a
+    lookalike path or a repointed target gets no relayed bearer.
+
+    Args:
+        egress_mode: The backend's egress_auth_mode.
+        base_path: The active server path the internal location serves.
+        proxy_pass_url: The selected server document's registered target.
+
+    Returns:
+        True for an egress-brokered backend or the exact built-in registry tools.
+    """
+    if egress_mode != "none":
+        return True
+    return is_builtin_airegistry_tools_target("mcp_server", base_path, proxy_pass_url)
+
+
+def _virtual_backend_lacks_credential(
+    server_info: dict[str, Any],
+    egress_mode: str,
+    base_path: str,
+    health_key: str,
+) -> bool:
+    """Return True when a virtual backend needs a credential the gateway cannot send.
+
+    The virtual backend hop attaches no registry-level credential, so a backend
+    registered with one (auth_scheme other than "none"), or one whose health
+    check got 401/403 (healthy-auth-expired), would list tools that fail when
+    called (issue #2079). Only a brokered backend gets a credential on the MCP
+    proxy hop, from the egress broker or the caller, so brokered backends are
+    never excluded here.
+
+    Args:
+        server_info: The selected server document for the backend.
+        egress_mode: The backend's egress_auth_mode.
+        base_path: The active server path the internal location serves.
+        health_key: The path health is recorded under, as _virtual_backend_is_routable
+            reads it.
+
+    Returns:
+        True when the backend should be left out of virtual servers.
+    """
+    if _virtual_backend_is_brokered(egress_mode, base_path, server_info.get("proxy_pass_url")):
+        return False
+    if (server_info.get("auth_scheme") or "none") != "none":
+        return True
+    return _server_health_status(health_key) == HealthStatus.HEALTHY_AUTH_EXPIRED
 
 
 def _server_health_status(
@@ -1049,74 +1365,6 @@ def _write_and_validate_config(
     raise RuntimeError(f"nginx config rejected by nginx -t: {message.strip()}")
 
 
-def _wrap_non_object_schema(
-    input_schema: dict[str, Any],
-) -> dict[str, Any]:
-    """Nest a non-object schema under properties.value, keeping its definitions.
-
-    References such as "#/$defs/Item" resolve against the document root. The
-    definitions therefore move to the new root, or the references would break.
-    """
-    inner = dict(input_schema)
-    wrapper: dict[str, Any] = {"type": "object", "properties": {"value": inner}}
-    for key in SCHEMA_DEFINITION_KEYS:
-        if key in inner:
-            wrapper[key] = inner.pop(key)
-    return wrapper
-
-
-def _ensure_mcp_compliant_schema(input_schema: dict[str, Any]) -> dict[str, Any]:
-    """Ensure inputSchema conforms to MCP spec by adding 'type': 'object' if missing.
-
-    The MCP spec requires all tool inputSchema definitions to have "type": "object"
-    at the top level. This function ensures backend tool schemas are compliant.
-
-    Args:
-        input_schema: The input schema from a backend tool
-
-    Returns:
-        MCP-compliant schema with "type": "object" at top level
-    """
-    if not input_schema:
-        return {"type": "object", "properties": {}}
-
-    # If schema already has "type": "object", return as-is
-    if input_schema.get("type") == "object":
-        return input_schema
-
-    # A type list that allows an object (for example ["object", "null"]) already
-    # describes the arguments object. MCP 2026-07-28 requires the root type to
-    # be exactly "object", so narrow it instead of nesting the arguments.
-    root_type = input_schema.get("type")
-    if isinstance(root_type, list) and "object" in root_type:
-        schema_copy = input_schema.copy()
-        schema_copy["type"] = "object"
-        return schema_copy
-
-    # If schema has "type" but it's not "object", wrap it
-    if "type" in input_schema:
-        logger.warning(
-            f"Tool inputSchema has non-object type '{input_schema.get('type')}'. "
-            "Wrapping in object schema to comply with MCP spec."
-        )
-        return _wrap_non_object_schema(input_schema)
-
-    # If no "type" field but has "properties", add "type": "object"
-    if "properties" in input_schema or "additionalProperties" in input_schema:
-        schema_copy = input_schema.copy()
-        schema_copy["type"] = "object"
-        return schema_copy
-
-    # Default: wrap unknown schema structure
-    logger.warning(
-        "Tool inputSchema missing 'type' field and has unexpected structure. "
-        "Adding 'type': 'object' to comply with MCP spec."
-    )
-    schema_copy = input_schema.copy()
-    schema_copy["type"] = "object"
-    return schema_copy
-
-
 class NginxConfigService:
     """Service for generating Nginx configuration for registered servers."""
 
@@ -1135,6 +1383,12 @@ class NginxConfigService:
         # Cache for get_additional_server_names (avoids hitting metadata
         # endpoints on every scheduler tick). Invalidated by mark_dirty().
         self._cached_server_names: str | None = None
+
+        # Virtual-backend warnings already logged. The reload scheduler renders
+        # the config every few seconds, so an unroutable backend would repeat
+        # the same WARNING on every tick. Each message is logged at WARNING
+        # once and at DEBUG after that, until mark_dirty() clears this set.
+        self._logged_virtual_warnings: set[str] = set()
 
         # Minimum interval between nginx reload signals. Prevents cascading
         # SIGHUP when many flush_now() calls land in rapid succession (e.g.
@@ -1442,11 +1696,16 @@ class NginxConfigService:
                             # of the leading '#' and emit a live directive.
                             # Registration validation now rejects such values;
                             # this protects legacy data persisted beforehand.
+                            # The block leaves out the health status text: an
+                            # unhealthy server's status changes between checks
+                            # (for example timeout, then connection error), and
+                            # each change would alter the config and reload nginx
+                            # with no routing change. The UI and API show the status.
                             safe_commented_path = self._sanitize_for_nginx_set(path)
                             safe_commented_url = self._sanitize_for_nginx_set(proxy_pass_url)
                             commented_block = f"""
 #    location {{{{ROOT_PATH}}}}{safe_commented_path}/ {{
-#        # Service currently unhealthy (status: {health_status})
+#        # Service currently unhealthy
 #        # Proxy to MCP server
 #        proxy_pass {safe_commented_url};
 #        proxy_http_version 1.1;
@@ -1475,7 +1734,7 @@ class NginxConfigService:
             # Parse Keycloak configuration from KEYCLOAK_URL environment variable
             import os
 
-            auth_provider = os.environ.get("AUTH_PROVIDER", "keycloak").lower()
+            auth_provider = os.environ.get("AUTH_PROVIDER", settings.auth_provider).lower()
 
             # Strip Keycloak location blocks from nginx config when not using Keycloak
             if auth_provider != "keycloak":
@@ -1501,49 +1760,6 @@ class NginxConfigService:
                     f"AUTH_PROVIDER is '{auth_provider}', removed PingFederate location blocks from nginx config"
                 )
 
-            # Parse Keycloak configuration from KEYCLOAK_URL environment variable.
-            # This always runs so the Keycloak template placeholders are filled even
-            # when another provider is active (the location blocks are stripped above).
-            keycloak_url = os.environ.get("KEYCLOAK_URL", "http://keycloak:8080")
-            # Parse scheme and host FIRST so that a downstream port-parse failure
-            # (urlparse raises ValueError on an out-of-range port) can never
-            # silently downgrade an intended https upstream to http. Downgrading
-            # to http would drop the fail-closed proxy_ssl_verify block, so we
-            # preserve the intended scheme and let nginx -t reject a genuinely
-            # malformed URL rather than trust an unverified https hop.
-            parsed_keycloak = urlparse(keycloak_url)
-            keycloak_scheme = parsed_keycloak.scheme or "http"
-            keycloak_host = parsed_keycloak.hostname or "keycloak"
-
-            # Validate that we can actually resolve the hostname
-            if not keycloak_host or keycloak_host == "keycloak":
-                # If we end up with just 'keycloak', use the full URL's netloc instead
-                keycloak_host = (
-                    parsed_keycloak.netloc.split(":")[0] if parsed_keycloak.netloc else "keycloak"
-                )
-                logger.warning(
-                    f"Keycloak hostname is 'keycloak', using netloc instead: {keycloak_host}"
-                )
-
-            # Resolve the port separately. Only ``.port`` can raise (bad port);
-            # on failure fall back to the scheme default WITHOUT touching the
-            # already-parsed scheme, so an https URL stays https (verify on).
-            try:
-                keycloak_port = str(parsed_keycloak.port or "")
-            except ValueError as e:
-                logger.warning(
-                    f"Invalid port in KEYCLOAK_URL '{keycloak_url}': {e}. "
-                    f"Using scheme default (scheme '{keycloak_scheme}' preserved)."
-                )
-                keycloak_port = ""
-            if not keycloak_port:
-                keycloak_port = "443" if keycloak_scheme == "https" else "8080"
-
-            logger.info(
-                f"Using Keycloak configuration from KEYCLOAK_URL '{keycloak_url}': "
-                f"{keycloak_scheme}://{keycloak_host}:{keycloak_port}"
-            )
-
             # Replace placeholders in template
             config_content = template_content.replace(
                 "{{LOCATION_BLOCKS}}", "\n".join(location_blocks)
@@ -1561,18 +1777,6 @@ class NginxConfigService:
             config_content = config_content.replace(
                 "{{NGINX_MARKER_SECRET}}",
                 self._sanitize_for_nginx_set(settings.auth_server_nginx_marker_secret),
-            )
-            config_content = config_content.replace("{{KEYCLOAK_SCHEME}}", keycloak_scheme)
-            config_content = config_content.replace("{{KEYCLOAK_HOST}}", keycloak_host)
-            config_content = config_content.replace("{{KEYCLOAK_PORT}}", keycloak_port)
-            # Render the per-location TLS trust block for the Keycloak upstream.
-            # Fail closed on https: proxy_ssl_verify stays ON so a MITM cannot
-            # substitute JWKS or intercept the token exchange to a BYO-https
-            # Keycloak. The in-cluster default (http://keycloak:8080) is plaintext,
-            # so this emits a comment only for that case and never verify-off.
-            config_content = config_content.replace(
-                "{{KEYCLOAK_PROXY_SSL}}",
-                _render_keycloak_proxy_ssl(keycloak_scheme, keycloak_host),
             )
 
             # Parse PingFederate configuration, falling back to defaults on any error
@@ -1722,6 +1926,13 @@ class NginxConfigService:
 
             root_path = os.environ.get("ROOT_PATH", "").rstrip("/")
             config_content = config_content.replace("{{ROOT_PATH}}", root_path)
+            if auth_provider == "keycloak":
+                config_content = _render_keycloak_proxy_config(
+                    config_content,
+                    os.environ.get("KEYCLOAK_URL", settings.keycloak_url),
+                    os.environ.get("KEYCLOAK_EXTERNAL_URL", settings.keycloak_external_url),
+                    os.environ.get("KEYCLOAK_REALM", "mcp-gateway"),
+                )
 
             # MCP 2025-06-18 / RFC 9728 §5.1: WWW-Authenticate on auth-failure 401s
             # must point at the gateway's PRM endpoint. The URL must match the
@@ -2009,34 +2220,6 @@ class NginxConfigService:
         return f"/_vs_backend{self._encode_path_for_location(backend_key)}"
 
     @staticmethod
-    def _is_host_resolvable_at_startup(
-        hostname: str,
-    ) -> bool:
-        """Decide whether an upstream host is safe to resolve at nginx config load.
-
-        Nginx resolves literal proxy_pass hosts when it loads the config and
-        fails to start ("host not found in upstream") if any cannot be resolved.
-        A fully-qualified domain name (contains a dot, e.g. "api.github.com") or
-        an IP address is expected to resolve in any environment, so it is safe to
-        emit as a literal proxy_pass (resolved once, no per-request DNS cost).
-
-        A bare hostname with no dot (e.g. a docker-compose service name like
-        "currenttime-server") only resolves inside the environment that defines
-        it. Treat it as NOT safe so the caller defers resolution to request time.
-
-        Args:
-            hostname: The upstream hostname (no scheme or port), may be empty.
-
-        Returns:
-            True if the host can be safely resolved at config load, else False.
-        """
-        if not hostname:
-            return False
-        # A dot indicates an FQDN or an IPv4 literal; both resolve everywhere.
-        # IPv6 literals contain colons and are also always resolvable.
-        return "." in hostname or ":" in hostname
-
-    @staticmethod
     def _sanitize_for_nginx_comment(
         value: str,
     ) -> str:
@@ -2183,6 +2366,8 @@ class NginxConfigService:
         auth_request_set $auth_user $upstream_http_x_user;
         auth_request_set $auth_username $upstream_http_x_username;
         auth_request_set $auth_method $upstream_http_x_auth_method;
+        # JSON-RPC error body for a refused request, returned by @forbidden_error.
+        auth_request_set $mcp_error_body $upstream_http_x_mcp_error_body;
 {_MCP_BODY_CAPTURE_SIZE_DIRECTIVES}
         rewrite_by_lua_file /etc/nginx/lua/capture_body.lua;
         content_by_lua_file /etc/nginx/lua/virtual_router.lua;
@@ -2497,6 +2682,28 @@ class NginxConfigService:
         logger.info(f"Generated {len(blocks)} generic-proxy location blocks")
         return blocks
 
+    def _warn_virtual_once(
+        self,
+        message: str,
+    ) -> None:
+        """Log a virtual-backend problem at WARNING once, then at DEBUG.
+
+        Config rendering runs on every reload-scheduler tick, so the same
+        problem would otherwise be logged every few seconds.
+
+        Args:
+            message: The fully formatted log message.
+        """
+        if message in self._logged_virtual_warnings:
+            logger.debug(message)
+            return
+        self._logged_virtual_warnings.add(message)
+        logger.warning(message)
+
+    def reset_virtual_warnings(self) -> None:
+        """Forget logged virtual-backend warnings so the next render logs them again."""
+        self._logged_virtual_warnings.clear()
+
     async def _renderable_virtual_backend(
         self,
         backend_path: str,
@@ -2513,29 +2720,35 @@ class NginxConfigService:
             if backend_version:
                 validate_server_path(f"{backend_path}:{backend_version}")
         except UrlValidationError:
-            logger.warning("Skipping invalid virtual backend path %r", backend_path)
+            self._warn_virtual_once(f"Skipping invalid virtual backend path {backend_path!r}")
             return None
 
         requested = await server_repo.get(backend_path)
         if not requested:
-            logger.warning("Backend server not found for virtual server mapping: %s", backend_path)
+            self._warn_virtual_once(
+                f"Backend server not found for virtual server mapping: {backend_path}"
+            )
             return None
         base_path = requested.get("active_version_id") or backend_path
         try:
             validate_server_path(base_path)
         except UrlValidationError:
-            logger.warning("Skipping invalid active path for virtual backend %s", backend_path)
+            self._warn_virtual_once(
+                f"Skipping invalid active path for virtual backend {backend_path}"
+            )
             return None
         active = await server_repo.get(base_path) if base_path != backend_path else requested
         if not active:
-            logger.warning("Active server not found for virtual backend %s", backend_path)
+            self._warn_virtual_once(f"Active server not found for virtual backend {backend_path}")
             return None
         if not _virtual_backend_is_routable(active, base_path):
-            logger.warning("Skipping disabled or unhealthy virtual backend %s", backend_path)
+            self._warn_virtual_once(
+                f"Skipping disabled or unhealthy virtual backend {backend_path}"
+            )
             return None
         egress_mode = active.get("egress_auth_mode", "none")
         if egress_mode not in ("none", "pat", "oauth_user", "obo_exchange"):
-            logger.warning("Invalid egress auth mode for virtual backend %s", backend_path)
+            self._warn_virtual_once(f"Invalid egress auth mode for virtual backend {backend_path}")
             return None
 
         requested_version = backend_version or (
@@ -2546,19 +2759,29 @@ class NginxConfigService:
             and backend_version
             and backend_version != requested.get("version")
         ):
-            logger.warning("Conflicting virtual backend version for %s", backend_path)
+            self._warn_virtual_once(f"Conflicting virtual backend version for {backend_path}")
             return None
         selected, version_id = active, ""
         if requested_version:
             routes = await self._resolve_version_routes(base_path, active)
             route = next((r for r in routes if r.label == requested_version), None)
             if route is None or base_path != backend_path and route.version_id != backend_path:
-                logger.warning("Skipping unavailable virtual backend version %s", backend_path)
+                self._warn_virtual_once(
+                    f"Skipping unavailable virtual backend version {backend_path}"
+                )
                 return None
             selected, version_id = route.server, route.version_id
 
         if self._version_upstream(base_path, _VersionRoute("", version_id, selected), True) is None:
-            logger.warning("Skipping unsafe virtual backend endpoint for %s", backend_path)
+            self._warn_virtual_once(f"Skipping unsafe virtual backend endpoint for {backend_path}")
+            return None
+        if _virtual_backend_lacks_credential(
+            selected, egress_mode, base_path, active.get("path") or base_path
+        ):
+            self._warn_virtual_once(
+                f"Skipping virtual backend {backend_path}: it needs a credential "
+                "the virtual server cannot send"
+            )
             return None
         return selected, egress_mode, version_id, base_path
 
@@ -2605,19 +2828,12 @@ class NginxConfigService:
                     continue
                 rendered_locations.add(location_path)
                 server_info, egress_mode, version_id, base_path = renderable
-                proxy_pass_url = server_info["proxy_pass_url"]
-                # Determine upstream host from proxy_pass_url
-                parsed_url = urlparse(proxy_pass_url)
-                upstream_host = parsed_url.netloc
-
+                admission_directive = _openapi_admission_directive(
+                    base_path, server_info["proxy_pass_url"]
+                )
                 # The same function the vend uses to approve the signed upstream, so
                 # the routed URL and the approved URL cannot drift.
                 mcp_proxy_url = selected_upstream(server_info, True)
-                # The common egress identity strips a terminal slash; a direct
-                # nginx proxy_pass needs the URI slash to replace the capture URI.
-                plain_proxy_url = mcp_proxy_url
-                if not urlparse(mcp_proxy_url).path:
-                    plain_proxy_url += "/"
                 if backend_version or version_id:
                     # The mapping owns one exact version: never let a client header
                     # change the signed destination chosen for this location.
@@ -2683,6 +2899,8 @@ class NginxConfigService:
         proxy_set_header X-Resolved-Upstream $backend_url;
         proxy_set_header X-Validate-Source-Secret "{self._sanitize_for_nginx_set(settings.auth_server_nginx_marker_secret)}";
         proxy_set_header X-Validate-Binding-Secret "{self._sanitize_for_nginx_set(settings.auth_server_nginx_marker_secret)}";
+        proxy_set_header X-Mcp-Connector-Binding "";
+        proxy_set_header X-Mcp-Connector-URL "";
         proxy_set_header X-Body $http_x_body;
         proxy_set_header X-Body-Uninspectable $http_x_body_uninspectable;
         proxy_set_header X-Registry-Api-Auth "";
@@ -2693,6 +2911,11 @@ class NginxConfigService:
         proxy_set_header X-Generic-Has-Upstream-Auth "";
         proxy_set_header X-Internal-Token-Generic "";
         proxy_set_header X-Internal-Token-Registry "";
+        # Sent empty, as in the shared /validate location: the auth server
+        # ignores them and a client value must never reach it.
+        proxy_set_header X-User-Pool-Id "";
+        proxy_set_header X-Client-Id "";
+        proxy_set_header X-Region "";
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Authorization $http_x_authorization;
@@ -2701,100 +2924,36 @@ class NginxConfigService:
     }}"""
                 location_blocks.append(auth_block)
 
-                if egress_mode != "none":
-                    mcp_proxy_read_timeout = _resolve_mcp_proxy_read_timeout_seconds()
-                    block = f"""
+                # Every backend goes through the auth-server MCP proxy, so one
+                # pinned, SSRF-guarded client makes every backend connection: it
+                # resolves, classifies and connects to the same address, which a
+                # direct nginx proxy_pass cannot do (nginx re-resolves the name).
+                mcp_proxy_read_timeout = _resolve_mcp_proxy_read_timeout_seconds()
+                block = f"""
     location = {location_path} {{
         internal;
         # The signed upstream claim is already the exact resolved MCP endpoint.
         # Do not append /mcp to custom or nested transport paths a second time.
         proxy_pass {safe_proxy_target};
         proxy_http_version 1.1;
+        # Reserved headers the hop could otherwise relay to the backend. The
+        # caller's credentials stay: the hop reads and strips them itself.
+{_vs_backend_header_clears()}
         proxy_set_header Host $host;
         proxy_set_header X-Internal-Token $http_x_internal_token;
         proxy_set_header X-Registered-Server-Path "{safe_backend_path}";
         proxy_set_header X-Registered-Route-Mode "virtual";
+        proxy_set_header X-Mcp-Connector-Binding "";
+        proxy_set_header X-Mcp-Connector-URL "";
         proxy_set_header X-Upstream-Url "";
         proxy_set_header X-User $http_x_user;
         proxy_set_header X-Username $http_x_username;
+{admission_directive}
         proxy_set_header Accept "application/json, text/event-stream";
         proxy_set_header Content-Type $content_type;
         proxy_read_timeout {mcp_proxy_read_timeout}s;
         proxy_send_timeout {mcp_proxy_read_timeout}s;
         proxy_buffering off;
-    }}"""
-                    location_blocks.append(block)
-                    continue
-
-                # Decide how to emit proxy_pass based on whether the backend host
-                # is safe to resolve at config-load time.
-                #
-                # Normal external hosts (with a dot, like api.github.com, or an IP)
-                # use a literal proxy_pass: nginx resolves them once at startup and
-                # caches for the worker's life, so there is no per-request DNS cost.
-                #
-                # Bare hostnames (no dot, e.g. a docker-compose service name like
-                # "currenttime-server") are NOT resolvable in every environment.
-                # A literal proxy_pass to such a host makes nginx fail to start with
-                # "host not found in upstream", crashing the whole registry
-                # container. For those we pass the URL through a variable plus a
-                # resolver so nginx resolves at request time instead; an
-                # unresolvable backend then degrades to a per-request 502 for only
-                # that backend rather than taking the gateway down at boot.
-                backend_hostname = parsed_url.hostname or ""
-                host_is_resolvable_at_startup = self._is_host_resolvable_at_startup(
-                    backend_hostname
-                )
-
-                # Registration and endpoint validation reject nginx metacharacters;
-                # sanitize again before interpolating a persisted URL or Host.
-                safe_mcp_proxy_url = self._sanitize_for_nginx_set(plain_proxy_url)
-                safe_upstream_host = self._sanitize_for_nginx_set(upstream_host)
-
-                if host_is_resolvable_at_startup:
-                    proxy_directive = f"proxy_pass {safe_mcp_proxy_url};"
-                else:
-                    # Nginx variables are server-scoped: keep versions disjoint.
-                    backend_var = (
-                        "$vs_backend_" + hashlib.sha256(location_path.encode()).hexdigest()[:16]
-                    )
-                    dns_resolver = _get_nginx_dns_resolver()
-                    dns_resolver_timeout = os.environ.get("NGINX_DNS_RESOLVER_TIMEOUT", "5")
-                    proxy_directive = (
-                        f"resolver {dns_resolver} valid=10s;\n"
-                        f"        resolver_timeout {dns_resolver_timeout}s;\n"
-                        f'        set {backend_var} "{safe_mcp_proxy_url}";\n'
-                        f"        proxy_pass {backend_var};"
-                    )
-
-                block = f"""
-    location = {location_path} {{
-        internal;
-        {proxy_directive}
-        proxy_http_version 1.1;
-        proxy_ssl_server_name on;
-        proxy_set_header Host {safe_upstream_host};
-        # SECURITY: this location proxies directly to a registrant-controlled
-        # (not fully trusted) MCP backend. It is reached via a Lua subrequest
-        # that inherits the parent request's headers, so every reserved header
-        # is cleared explicitly: the caller's credentials (Authorization,
-        # X-Authorization, Proxy-Authorization, Cookie), the gateway's signed
-        # internal tokens, and the internal routing/identity headers. The list
-        # comes from RESERVED_CUSTOM_HEADER_NAMES (_VS_BACKEND_STRIPPED_HEADERS).
-{_vs_backend_header_clears()}
-        # Forward the validated caller identity so backends can attribute
-        # write operations to the authenticated user.  These are set as
-        # request headers by virtual_router.lua (ngx.req.set_header) before
-        # the ngx.location.capture subrequest.
-        proxy_set_header X-User $http_x_user;
-        proxy_set_header X-Username $http_x_username;
-        proxy_buffering off;
-        proxy_set_header Accept "application/json, text/event-stream";
-        proxy_set_header Content-Type $content_type;
-        # Only the egress broker may mark a response as pre-consent; a
-        # registrant's upstream must not be able to speak for the gateway.
-        proxy_hide_header X-MCP-Backend-Initialized;
-        proxy_hide_header X-Egress-Consent-Required;
     }}"""
                 location_blocks.append(block)
                 logger.debug(
@@ -2837,6 +2996,9 @@ class NginxConfigService:
 
                 tools = []
                 tool_backend_map = {}
+                # A mapped MCP App tool needs resources/read for its ui:// page,
+                # so only then does the virtual server advertise resources.
+                has_mcp_app_tool = False
 
                 for tm in vs.tool_mappings:
                     # Only backends that get internal locations may appear in a
@@ -2845,11 +3007,9 @@ class NginxConfigService:
                         tm.backend_server_path, server_repo, tm.backend_version
                     )
                     if renderable is None:
-                        logger.warning(
-                            "Omitting tool %r of %s: backend %s has no internal location",
-                            tm.tool_name,
-                            vs.path,
-                            tm.backend_server_path,
+                        self._warn_virtual_once(
+                            f"Omitting tool {tm.tool_name!r} of {vs.path}: "
+                            f"backend {tm.backend_server_path} has no internal location"
                         )
                         continue
                     server_info, egress_mode, version_id, base_path = renderable
@@ -2860,12 +3020,20 @@ class NginxConfigService:
                     tool_display_name = tm.alias if tm.alias else tm.tool_name
                     description = tm.description_override or ""
                     input_schema: dict[str, Any] = {}
+                    # title, annotations and outputSchema of the backend tool, so
+                    # the Lua fallback tools/list keeps them (MCP field names).
+                    tool_metadata: dict[str, Any] = {}
+                    is_mcp_app_tool = False
 
                     for st in server_info.get("tool_list", []):
                         if st.get("name") == tm.tool_name:
                             description = tm.description_override or st.get("description", "")
                             input_schema = stored_input_schema(st)
+                            tool_metadata = stored_tool_metadata(st)
+                            is_mcp_app_tool = stored_ui_resource_uri(st) is not None
                             break
+                    if is_mcp_app_tool:
+                        has_mcp_app_tool = True
 
                     input_schema = _ensure_mcp_compliant_schema(input_schema)
 
@@ -2883,7 +3051,21 @@ class NginxConfigService:
                             "block_server_path": base_path,
                             "backend_version": tm.backend_version,
                             "egress_auth_mode": egress_mode,
+                            # The router always discovers these backends live: an
+                            # egress backend's list can depend on the user's
+                            # credential, the bundled registry tools filter their
+                            # list per caller (issue #2079), and an MCP App
+                            # backend's tools carry _meta (the ui:// page) and
+                            # execution, which the stored tool list does not keep.
+                            "live_discovery": _virtual_backend_is_brokered(
+                                egress_mode, base_path, server_info.get("proxy_pass_url")
+                            )
+                            or count_mcp_app_tools(server_info.get("tool_list")) > 0,
+                            # Only backends with an MCP App tool are asked for
+                            # resources, since only their pages are advertised.
+                            "mcp_app": is_mcp_app_tool,
                             "required_scopes": required_scopes,
+                            **tool_metadata,
                         }
                     )
 
@@ -2900,13 +3082,22 @@ class NginxConfigService:
                     "required_scopes": vs.required_scopes,
                     "tools": tools,
                     "tool_backend_map": tool_backend_map,
+                    # The stored tool lists stay current only with tool refresh
+                    # on, so only then may tools/list answer from this file.
+                    "serve_tools_from_mapping": settings.tool_refresh_enabled,
+                    "advertise_resources": has_mcp_app_tool,
                 }
+                if has_mcp_app_tool:
+                    # The router corrects each page's Claude sandbox domain to
+                    # the virtual server's own connector URL.
+                    mapping_data["mcp_app_ui_domains"] = _virtual_mcp_app_ui_domains(vs.path)
 
                 # Atomic, so virtual_router.lua never reads a half-written file.
+                # Compact: the router copies the file into a shared dict.
                 mapping_path = mappings_dir / f"{server_id}.json"
                 _atomic_write_text(
                     mapping_path,
-                    json.dumps(mapping_data, indent=2, default=str),
+                    json.dumps(mapping_data, separators=(",", ":"), default=str),
                     record_metric=False,
                 )
 
@@ -3327,6 +3518,14 @@ class NginxConfigService:
         # escaping here means legacy data persisted before validation existed
         # still cannot break out of a quoted directive context.
         safe_registered_path = self._sanitize_for_nginx_set(path.rstrip("/"))
+        # MCP Apps connector URL: the registry's public origin plus the exact
+        # request URI, or nothing when REGISTRY_URL is unset.
+        connector_origin = _mcp_connector_origin()
+        connector_value = (
+            f"{self._sanitize_for_nginx_set(connector_origin)}$request_uri"
+            if connector_origin
+            else ""
+        )
 
         # For servers that need a per-server PRM (obo_exchange on any provider,
         # oauth_user on Entra only -- see server_needs_per_server_prm), the 401
@@ -3415,6 +3614,9 @@ class NginxConfigService:
         # Resolve nginx read/send timeout from MCP_PROXY_TIMEOUT (+ buffer) so
         # the inner auth-server hop always times out first.
         mcp_proxy_read_timeout = _resolve_mcp_proxy_read_timeout_seconds()
+        admission_directive = _openapi_admission_directive(
+            path, (server_info or {}).get("proxy_pass_url"), proxy_pass_url
+        )
 
         # Common proxy settings
         common_settings = f"""
@@ -3447,6 +3649,8 @@ class NginxConfigService:
         # client-supplied registered-resource or route-mode headers.
         set $registered_server_path "{safe_registered_path}";
         set $registered_route_mode "direct";
+        # $request_uri retains ROOT_PATH, escapes, a bare path and its query.
+        set $mcp_connector_url "{connector_value}";
 
         # Authenticate request - pass entire request to auth server
         auth_request /validate;
@@ -3473,6 +3677,8 @@ class NginxConfigService:
         auth_request_set $rl_limit $upstream_http_x_ratelimit_limit;
         auth_request_set $rl_reset $upstream_http_x_ratelimit_reset;
         auth_request_set $rl_retry $upstream_http_retry_after;
+        # JSON-RPC error body for a refused request, returned by @forbidden_error.
+        auth_request_set $mcp_error_body $upstream_http_x_mcp_error_body;
 {proxy_directive}
         proxy_http_version 1.1;
         proxy_ssl_server_name on;
@@ -3506,6 +3712,10 @@ class NginxConfigService:
         proxy_set_header X-Internal-Token $auth_internal_token;
         proxy_set_header X-Registered-Server-Path "{safe_registered_path}";
         proxy_set_header X-Registered-Route-Mode "direct";
+        # OpenAPI MCP admission marker: this server's own, or empty.
+{admission_directive}
+        proxy_set_header X-Mcp-Connector-Binding "";
+        proxy_set_header X-Mcp-Connector-URL "";
 
         # Pass all original client headers
         proxy_pass_request_headers on;
@@ -3633,6 +3843,7 @@ class NginxReloadScheduler:
         """Signal that nginx config needs regeneration. Non-blocking."""
         self._dirty = True
         nginx_service._cached_server_names = None
+        nginx_service.reset_virtual_warnings()
 
     def seed_hash(self, config_text: str) -> None:
         """Set the initial config hash after startup generation.
@@ -3671,6 +3882,9 @@ class NginxReloadScheduler:
             await self._do_reload_if_changed()
 
     async def _do_reload_if_changed(self) -> None:
+        if not settings.nginx_updates_enabled:
+            self._dirty = False
+            return
         async with self._flush_lock:
             self._dirty = False
             try:

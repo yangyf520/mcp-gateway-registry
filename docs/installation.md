@@ -32,7 +32,6 @@ hf download sentence-transformers/all-MiniLM-L6-v2 --local-dir ${HOME}/mcp-gatew
 # 4. Configure environment - edit .env with your passwords
 nano .env
 # Set: KEYCLOAK_ADMIN_PASSWORD, INITIAL_ADMIN_PASSWORD (must match), KEYCLOAK_DB_PASSWORD
-# Set: SESSION_COOKIE_SECURE=false (for HTTP localhost)
 
 # Generate SECRET_KEY
 SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(64))")
@@ -111,12 +110,8 @@ hf download sentence-transformers/all-MiniLM-L6-v2 --local-dir ${HOME}/mcp-gatew
 # 6. Configure environment - edit .env with your passwords
 nano .env
 # Set: KEYCLOAK_ADMIN_PASSWORD, INITIAL_ADMIN_PASSWORD (must match), KEYCLOAK_DB_PASSWORD
-# Set: SESSION_COOKIE_SECURE=false (for HTTP localhost)
-# For Podman: Set KEYCLOAK_URL=http://localhost:18080
-
-# Generate SECRET_KEY
-SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(64))")
-sed -i "s/^#*\s*SECRET_KEY=.*/SECRET_KEY=$SECRET_KEY/" .env
+# On Podman, build_and_run.sh sets the browser-facing URLs and generates SECRET_KEY,
+# DOCUMENTDB_PASSWORD, and OPENBAO_TOKEN for you
 
 # 7. Deploy with Podman
 export DOCKERHUB_ORG=mcpgateway
@@ -331,7 +326,7 @@ cd mcp-gateway-registry
 # Configure environment
 cp .env.example .env
 nano .env  # Configure required values
-# Important: Set KEYCLOAK_URL=http://localhost:18080 for Podman
+# build_and_run.sh sets the browser-facing URLs for Podman
 
 # Deploy with Podman (explicit)
 ./build_and_run.sh --prebuilt --podman
@@ -381,9 +376,10 @@ open http://localhost
 
 The deployment uses `docker-compose.podman.yml` when using Podman, which:
 
-1. **Remaps privileged ports**: Maps container ports 80→8080 and 443→8443 on the host
-2. **Adds SELinux labels**: Adds `:z` mount options for SELinux compatibility (Linux)
+1. **Uses unprivileged ports**: Publishes the gateway on ports 8080 and 8443
+2. **Prepares log directory and SELinux label**: `build_and_run.sh` creates `/var/log/containers/ai-registry` inside the Podman VM (or via `podman unshare` on rootless Linux) and sets `container_file_t` when SELinux is enabled
 3. **Maintains compatibility**: All internal service-to-service communication unchanged
+4. **Requires MongoDB authentication**: `build_and_run.sh` adds a root user to a data volume created before authentication was on, and keeps your data
 
 ### Troubleshooting Podman
 
@@ -412,7 +408,8 @@ podman machine start
 lsof -i :8080
 lsof -i :8443
 
-# Stop conflicting services or use different ports by editing docker-compose.podman.yml
+# Stop the conflicting service, or set REGISTRY_HTTP_HOST_PORT,
+# REGISTRY_HTTPS_HOST_PORT or AUTH_SERVER_HOST_PORT in .env
 ```
 
 **Issue: Podman compose command not found**

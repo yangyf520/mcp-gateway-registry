@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef, ReactNode } from 'react';
 import axios from 'axios';
 import { useRegistryConfig } from '../hooks/useRegistryConfig';
 import type { LocalRuntime } from '../types/server';
@@ -45,6 +45,10 @@ interface Server {
   } | null;
   status?: 'healthy' | 'healthy-auth-expired' | 'unhealthy' | 'unknown' | 'local';
   num_tools?: number;
+  // MCP Apps: tools that open an interactive page in the chat client.
+  num_mcp_app_tools?: number;
+  // Issue #2022: set from metadata.openapi_server.slug for OpenAPI MCP servers.
+  openapi_server_slug?: string;
   type: 'server' | 'agent';
   proxy_pass_url?: string;
   // ARD discovery imports (#1296): URL to the source registry's server.json
@@ -117,6 +121,13 @@ interface ServerStatsContextType {
 
 const ServerStatsContext = createContext<ServerStatsContextType | undefined>(undefined);
 
+
+/** The OpenAPI MCP server slug from a server's metadata, if it has one (issue #2022). */
+const _openApiServerSlug = (metadata: unknown): string | undefined => {
+  const openapi = (metadata as { openapi_server?: { slug?: unknown } } | null)?.openapi_server;
+  return typeof openapi?.slug === 'string' ? openapi.slug : undefined;
+};
+
 // Helper function to map backend health status to frontend status
 const mapHealthStatus = (healthStatus: string): 'healthy' | 'unhealthy' | 'unknown' | 'local' => {
   if (!healthStatus || healthStatus === 'unknown') return 'unknown';
@@ -147,13 +158,31 @@ export const ServerStatsProvider: React.FC<ServerStatsProviderProps> = ({ childr
   // Get registry config to determine which features are enabled
   const { config: registryConfig } = useRegistryConfig();
 
-  const fetchData = useCallback(async () => {
-    // Wait for registry config before fetching. Without it we don't yet know
-    // which custom types exist, so computing stats now would show a core-only
-    // total that visibly jumps when the custom counts arrive a moment later.
-    if (!registryConfig) {
-      return;
-    }
+  // Invalidate reads that started before a mutation. All callers await the
+  // trailing read so cards and sidebar counts use the same fresh snapshot.
+  const inFlightRef = useRef<Promise<void> | null>(null);
+  const requestedRef = useRef(0);
+  const mountedRef = useRef(false);
+  const configRef = useRef(registryConfig);
+  configRef.current = registryConfig;
+  const configReadyRef = useRef<(() => void) | null>(null);
+  const controllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestedRef.current += 1;
+      configReadyRef.current?.();
+      controllerRef.current?.abort();
+    };
+  }, []);
+
+  const _fetchDataImpl = useCallback(async (revision: number, signal: AbortSignal) => {
+    const isCurrent = () => mountedRef.current
+      && requestedRef.current === revision
+      && configRef.current === registryConfig
+      && !signal.aborted;
     try {
       setLoading(true);
       setError(null);
@@ -176,6 +205,7 @@ export const ServerStatsProvider: React.FC<ServerStatsProviderProps> = ({ childr
             url: '/api/servers',
             itemsKey: 'servers',
             params: { include_tools: false },
+            axiosConfig: { signal },
           }).catch(() => [] as any[]),
         );
       } else {
@@ -187,6 +217,7 @@ export const ServerStatsProvider: React.FC<ServerStatsProviderProps> = ({ childr
           fetchAllPages({
             url: '/api/agents',
             itemsKey: 'agents',
+            axiosConfig: { signal },
           }).catch(() => [] as any[]),
         );
       } else {
@@ -200,6 +231,7 @@ export const ServerStatsProvider: React.FC<ServerStatsProviderProps> = ({ childr
             url: '/api/skills',
             itemsKey: 'skills',
             params: { include_disabled: true },
+            axiosConfig: { signal },
           }).catch(() => [] as any[]),
         );
       } else {
@@ -219,7 +251,9 @@ export const ServerStatsProvider: React.FC<ServerStatsProviderProps> = ({ childr
           itemsKey: 'records',
           pageSize: CUSTOM_ENTITY_PAGE_SIZE,
           offsetParam: 'skip',
+          axiosConfig: { signal },
         }).catch((err) => {
+          if (signal.aborted) return [] as CustomEntityRecord[];
           // Treat as zero records so one stale type doesn't blank the sidebar.
           // Log so a real failure (auth, 422, 5xx) is visible rather than
           // silently zeroed out.
@@ -232,8 +266,9 @@ export const ServerStatsProvider: React.FC<ServerStatsProviderProps> = ({ childr
       // empty list — sections then render via the per-tab descriptor fetch.
       const descriptorsPromise = customTypes.length
         ? axios
-            .get('/api/custom-types')
+            .get('/api/custom-types', { signal })
             .catch((err) => {
+              if (signal.aborted) return { data: { custom_types: [] } };
               console.error('Failed to fetch custom type descriptors:', err);
               return { data: { custom_types: [] } };
             })
@@ -244,6 +279,7 @@ export const ServerStatsProvider: React.FC<ServerStatsProviderProps> = ({ childr
         Promise.all(customPromises),
         descriptorsPromise,
       ]);
+      if (!isCurrent()) return;
       const [serversList, agentsList, skillsList] = coreLists;
 
       const descriptorsByName = new Map<string, CustomTypeDescriptor>(
@@ -276,6 +312,8 @@ export const ServerStatsProvider: React.FC<ServerStatsProviderProps> = ({ childr
           security_scan: serverInfo.security_scan ?? null,
           status: mapHealthStatus(serverInfo.health_status || 'unknown'),
           num_tools: serverInfo.num_tools || 0,
+          num_mcp_app_tools: serverInfo.num_mcp_app_tools || 0,
+          openapi_server_slug: _openApiServerSlug(serverInfo.metadata),
           type: 'server' as const,
           proxy_pass_url: serverInfo.proxy_pass_url || '',
           version: serverInfo.version,
@@ -407,19 +445,74 @@ export const ServerStatsProvider: React.FC<ServerStatsProviderProps> = ({ childr
       };
       setStats(newStats);
     } catch (err: any) {
+      if (!isCurrent()) return;
       console.error('Failed to fetch data:', err);
       setError(err.response?.data?.detail || 'Failed to fetch data');
       setServers([]);
       setAgents([]);
       setCustomRecordsByType([]);
       setStats({ total: 0, enabled: 0, disabled: 0, withIssues: 0 });
-    } finally {
-      setLoading(false);
     }
   }, [registryConfig]);
 
+  const fetchImplRef = useRef(_fetchDataImpl);
+  fetchImplRef.current = _fetchDataImpl;
+
+  const fetchData = useCallback((): Promise<void> => {
+    requestedRef.current += 1;
+    controllerRef.current?.abort();
+    if (!mountedRef.current) return Promise.resolve();
+    if (inFlightRef.current) return inFlightRef.current;
+
+    // Install the promise before starting requests. Synchronous invalidations
+    // share this microtask and require only one read.
+    const run = Promise.resolve().then(async () => {
+      try {
+        while (mountedRef.current) {
+          if (!configRef.current) {
+            await new Promise<void>((resolve) => { configReadyRef.current = resolve; });
+            configReadyRef.current = null;
+            continue;
+          }
+          const revision = requestedRef.current;
+          const config = configRef.current;
+          const controller = new AbortController();
+          controllerRef.current = controller;
+          await fetchImplRef.current(revision, controller.signal);
+          controllerRef.current = null;
+          if (requestedRef.current === revision && configRef.current === config) break;
+        }
+      } finally {
+        inFlightRef.current = null;
+        if (mountedRef.current && configRef.current) setLoading(false);
+      }
+    });
+    inFlightRef.current = run;
+    return run;
+  }, []);
+
   useEffect(() => {
-    fetchData();
+    if (!registryConfig) setLoading(true);
+    configReadyRef.current?.();
+    void fetchData();
+    return () => controllerRef.current?.abort();
+  }, [registryConfig, fetchData]);
+
+  // Keep the shared stats/servers/agents/custom-records in sync after ANY
+  // mutation. Several flows (notably skill create/edit/delete/toggle) refresh
+  // only their own sibling data source and never this context, so the sidebar
+  // counts and any list derived from here would otherwise stay stale until a
+  // manual page refresh. Every mutation handler already dispatches the
+  // 'registry-data-changed' event (the same signal Layout uses to refresh the
+  // tag list), so listening for it here is the single place that keeps this
+  // shared source consistent. Early events wait for registryConfig, avoiding
+  // a core-only count flash.
+  useEffect(() => {
+    const handleDataChanged = () => {
+      void fetchData();
+    };
+    window.addEventListener('registry-data-changed', handleDataChanged);
+    return () => window.removeEventListener('registry-data-changed', handleDataChanged);
   }, [fetchData]);
 
   const value: ServerStatsContextType = {
