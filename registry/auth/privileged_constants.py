@@ -74,16 +74,36 @@ _SKILL_MANAGEMENT_SCOPES: frozenset[str] = frozenset(
     {"publish_skill", "modify_skill", "delete_skill", "toggle_skill"}
 )
 
+# Virtual-server management scopes (create_/modify_/delete_virtual_server) also
+# match the mutating prefixes, but they gate ONE asset family -- a virtual server
+# the caller assembles out of backends they can already reach -- not registry
+# administration. Excluding them lets an operator grant ordinary users the
+# virtual-server family (so they can publish their own aggregated MCP servers)
+# without silently promoting them to full registry admin. ``list_virtual_server``
+# is read-only-prefixed and already excluded. The routes that enforce these keys
+# add the two guards that keep the grant bounded: mutations stay owner-only, and
+# a non-admin may only aggregate backends their own scopes already reach.
+# Cross-OWNER management is a separate, non-listed key --
+# ``manage_all_virtual_server`` (defined with the other permission keys in
+# ``asset_permissions.py``). ``manage_`` matches no prefix above, which is how an
+# operator grants one person edit rights over everybody's virtual servers without
+# promoting them to registry admin.
+_VIRTUAL_SERVER_MANAGEMENT_SCOPES: frozenset[str] = frozenset(
+    {"create_virtual_server", "modify_virtual_server", "delete_virtual_server"}
+)
+
 
 def is_admin_conferring_action(action: str) -> bool:
     """Return True if holding ``action`` for "all" resources confers admin.
 
     An action confers admin when it starts with a mutating management prefix
     (``ADMIN_ACTION_PREFIXES``) AND is not an excluded scope: a per-type
-    custom-entity scope (``create_/modify_/delete_<type>_entity``) or a
-    skill-management scope (``publish_/modify_/delete_/toggle_skill``). Read-only
-    prefixed actions (``list_``/``get_``/``health_check_``) never match a mutating
-    prefix and so are non-conferring by construction.
+    custom-entity scope (``create_/modify_/delete_<type>_entity``), a
+    skill-management scope (``publish_/modify_/delete_/toggle_skill``) or a
+    virtual-server management scope
+    (``create_/modify_/delete_virtual_server``). Read-only prefixed actions
+    (``list_``/``get_``/``health_check_``) never match a mutating prefix and so
+    are non-conferring by construction.
 
     This is the sole gate for the admin-derivation rule; both the per-request
     admin check and the privileged-write guard defer to it so the exclusion
@@ -102,6 +122,8 @@ def is_admin_conferring_action(action: str) -> bool:
     if _PER_TYPE_ENTITY_SCOPE_RE.match(action):
         return False
     if action in _SKILL_MANAGEMENT_SCOPES:
+        return False
+    if action in _VIRTUAL_SERVER_MANAGEMENT_SCOPES:
         return False
     return True
 

@@ -6,7 +6,10 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from registry.api.virtual_server_routes import _normalize_virtual_path
+from registry.api.virtual_server_routes import (
+    _normalize_virtual_path,
+    _virtual_server_grant_matches,
+)
 from registry.auth.dependencies import nginx_proxied_auth
 from registry.main import app
 from registry.schemas.virtual_server_models import VirtualServerConfig
@@ -172,6 +175,66 @@ class TestCreateVirtualServer:
 
         assert response.status_code == 403
 
+    def test_create_allows_matching_ui_permission(
+        self,
+        client,
+        mock_vs_service,
+    ):
+        """A non-admin may create when its path grant matches the request."""
+        context = {
+            **USER_CONTEXT,
+            "username": "publisher",
+            "accessible_servers": ["/github"],
+            "ui_permissions": {
+                "create_virtual_server": ["/virtual/scoped"],
+            },
+        }
+        app.dependency_overrides[nginx_proxied_auth] = lambda: context
+        mock_vs_service.create_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/scoped",
+            server_name="Scoped",
+            created_by="publisher",
+        )
+        try:
+            with patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ):
+                response = client.post(
+                    "/api/virtual-servers",
+                    json={**SAMPLE_VS_DATA, "path": "/virtual/scoped"},
+                )
+        finally:
+            app.dependency_overrides.pop(nginx_proxied_auth, None)
+
+        assert response.status_code == 201
+
+    def test_create_rejects_non_matching_path_grant(
+        self,
+        client,
+        mock_vs_service,
+    ):
+        """A path-scoped create grant cannot target another virtual server."""
+        context = {
+            **USER_CONTEXT,
+            "ui_permissions": {"create_virtual_server": ["/virtual/other"]},
+        }
+        app.dependency_overrides[nginx_proxied_auth] = lambda: context
+        try:
+            with patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ):
+                response = client.post(
+                    "/api/virtual-servers",
+                    json={**SAMPLE_VS_DATA, "path": "/virtual/scoped"},
+                )
+        finally:
+            app.dependency_overrides.pop(nginx_proxied_auth, None)
+
+        assert response.status_code == 403
+        mock_vs_service.create_virtual_server.assert_not_awaited()
+
     def test_create_validation_error(self, client, mock_auth_admin, mock_vs_service):
         """Test creating with invalid data returns 400."""
         from registry.exceptions import VirtualServerValidationError
@@ -250,6 +313,11 @@ class TestUpdateVirtualServer:
 
     def test_update_success(self, client, mock_auth_admin, mock_vs_service):
         """Test updating a virtual server."""
+        mock_vs_service.get_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Dev Essentials",
+            created_by="admin",
+        )
         updated_config = VirtualServerConfig(
             path="/virtual/dev-essentials",
             server_name="Updated Name",
@@ -281,12 +349,88 @@ class TestUpdateVirtualServer:
 
         assert response.status_code == 403
 
+    def test_update_allows_star_grant_for_owner(self, client, mock_vs_service):
+        """A non-admin owner may update with the ``*`` wildcard grant."""
+        context = {
+            **USER_CONTEXT,
+            "username": "owner",
+            "ui_permissions": {"modify_virtual_server": ["*"]},
+        }
+        app.dependency_overrides[nginx_proxied_auth] = lambda: context
+        mock_vs_service.get_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Dev Essentials",
+            created_by="owner",
+        )
+        mock_vs_service.update_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Updated",
+            created_by="owner",
+        )
+        try:
+            with patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ):
+                response = client.put(
+                    "/api/virtual-servers/virtual/dev-essentials",
+                    json={"server_name": "Updated"},
+                )
+        finally:
+            app.dependency_overrides.pop(nginx_proxied_auth, None)
+
+        assert response.status_code == 200
+
+    def test_manage_all_virtual_server_allows_cross_owner_update(
+        self,
+        client,
+        mock_vs_service,
+    ):
+        """The manage-all grant lifts only the update owner restriction."""
+        context = {
+            **USER_CONTEXT,
+            "username": "manager",
+            "ui_permissions": {
+                "modify_virtual_server": ["all"],
+                "manage_all_virtual_server": ["all"],
+            },
+        }
+        app.dependency_overrides[nginx_proxied_auth] = lambda: context
+        mock_vs_service.get_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/team-server",
+            server_name="Team Server",
+            created_by="another-user",
+        )
+        mock_vs_service.update_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/team-server",
+            server_name="Updated",
+            created_by="another-user",
+        )
+        try:
+            with patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ):
+                response = client.put(
+                    "/api/virtual-servers/virtual/team-server",
+                    json={"server_name": "Updated"},
+                )
+        finally:
+            app.dependency_overrides.pop(nginx_proxied_auth, None)
+
+        assert response.status_code == 200
+
 
 class TestDeleteVirtualServer:
     """Tests for DELETE /api/virtual-servers/{path}."""
 
     def test_delete_success(self, client, mock_auth_admin, mock_vs_service):
         """Test deleting a virtual server."""
+        mock_vs_service.get_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Dev Essentials",
+            created_by="admin",
+        )
         mock_vs_service.delete_virtual_server.return_value = True
 
         with patch(
@@ -310,6 +454,32 @@ class TestDeleteVirtualServer:
             )
 
         assert response.status_code == 403
+
+    def test_delete_allows_all_grant_for_owner(self, client, mock_vs_service):
+        """A non-admin owner may delete with the ``all`` grant."""
+        context = {
+            **USER_CONTEXT,
+            "username": "owner",
+            "ui_permissions": {"delete_virtual_server": ["all"]},
+        }
+        app.dependency_overrides[nginx_proxied_auth] = lambda: context
+        mock_vs_service.get_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Dev Essentials",
+            created_by="owner",
+        )
+        try:
+            with patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ):
+                response = client.delete(
+                    "/api/virtual-servers/virtual/dev-essentials",
+                )
+        finally:
+            app.dependency_overrides.pop(nginx_proxied_auth, None)
+
+        assert response.status_code == 204
 
     def test_delete_not_found(self, client, mock_auth_admin, mock_vs_service):
         """Test deleting a nonexistent virtual server."""
@@ -335,6 +505,11 @@ class TestToggleVirtualServer:
 
     def test_toggle_enable(self, client, mock_auth_admin, mock_vs_service):
         """Test enabling a virtual server."""
+        mock_vs_service.get_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Dev Essentials",
+            created_by="admin",
+        )
         mock_vs_service.toggle_virtual_server.return_value = True
 
         with patch(
@@ -363,6 +538,51 @@ class TestToggleVirtualServer:
 
         assert response.status_code == 403
 
+    def test_toggle_respects_modify_path_grant(self, client, mock_vs_service):
+        """Toggle uses modify permission and exact path matching."""
+        context = {
+            **USER_CONTEXT,
+            "username": "owner",
+            "ui_permissions": {
+                "modify_virtual_server": ["/virtual/dev-essentials"],
+            },
+        }
+        app.dependency_overrides[nginx_proxied_auth] = lambda: context
+        mock_vs_service.get_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/dev-essentials",
+            server_name="Dev Essentials",
+            created_by="owner",
+        )
+        try:
+            with patch(
+                "registry.api.virtual_server_routes.get_virtual_server_service",
+                return_value=mock_vs_service,
+            ):
+                response = client.post(
+                    "/api/virtual-servers/virtual/dev-essentials/toggle",
+                    json={"enabled": True},
+                )
+        finally:
+            app.dependency_overrides.pop(nginx_proxied_auth, None)
+
+        assert response.status_code == 200
+
+
+class TestVirtualServerPermissionHelpers:
+    """Tests for shared virtual-server grant matching semantics."""
+
+    @pytest.mark.parametrize("grant", ["all", "*"])
+    def test_wildcard_grants_match_any_path(self, grant):
+        assert _virtual_server_grant_matches([grant], "/virtual/example")
+
+    def test_path_grant_matches_only_same_path(self):
+        assert _virtual_server_grant_matches(
+            ["/virtual/example"], "/virtual/example"
+        )
+        assert not _virtual_server_grant_matches(
+            ["/virtual/example"], "/virtual/other"
+        )
+
     def test_toggle_not_found(self, client, mock_auth_admin, mock_vs_service):
         """Test toggling a nonexistent virtual server returns 404."""
         from registry.exceptions import VirtualServerNotFoundError
@@ -386,6 +606,11 @@ class TestToggleVirtualServer:
         """Test toggling with validation error returns 400."""
         from registry.exceptions import VirtualServerValidationError
 
+        mock_vs_service.get_virtual_server.return_value = VirtualServerConfig(
+            path="/virtual/empty",
+            server_name="Empty",
+            created_by="admin",
+        )
         mock_vs_service.toggle_virtual_server.side_effect = VirtualServerValidationError(
             "Cannot enable virtual server with no tool mappings"
         )

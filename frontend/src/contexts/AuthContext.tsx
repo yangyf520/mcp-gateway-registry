@@ -32,6 +32,11 @@ interface UIPermissions {
   modify_skill?: string[];
   delete_skill?: string[];
   toggle_skill?: string[];
+  // Cross-owner virtual-server management. A wildcard "all" or "*" unlocks it,
+  // and it is not admin: "manage_" matches no
+  // server-side admin prefix, so a holder cannot touch MCP servers, agents or
+  // skills and cannot delete a virtual server they did not create.
+  manage_all_virtual_server?: string[];
   [key: string]: string[] | undefined;
 }
 

@@ -85,7 +85,6 @@ class TestAdminConferringExclusion:
 
     def test_real_admin_actions_confer(self):
         assert is_admin_conferring_action("register_service") is True
-        assert is_admin_conferring_action("create_virtual_server") is True
         assert is_admin_conferring_action("delete_agent") is True
 
     def test_read_only_never_confers(self):
@@ -97,6 +96,11 @@ class TestAdminConferringExclusion:
         assert is_admin_conferring_action("create_dataset_entity") is False
         assert is_admin_conferring_action("modify_dataset_entity") is False
         assert is_admin_conferring_action("delete_dataset_entity") is False
+
+    def test_virtual_server_management_scopes_excluded(self):
+        assert is_admin_conferring_action("create_virtual_server") is False
+        assert is_admin_conferring_action("modify_virtual_server") is False
+        assert is_admin_conferring_action("delete_virtual_server") is False
 
     def test_every_minted_scope_is_non_conferring(self):
         # No scope the feature mints may ever confer admin.

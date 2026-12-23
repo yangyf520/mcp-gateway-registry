@@ -1743,9 +1743,6 @@ class TestUserIsAdmin:
             "publish_agent",
             "modify_agent",
             "delete_agent",
-            "create_virtual_server",
-            "modify_virtual_server",
-            "delete_virtual_server",
         ],
     )
     def test_admin_with_mutating_action_all(self, action: str):
@@ -1894,6 +1891,14 @@ class TestUserIsAdmin:
         }
         assert _user_is_admin(ui_permissions) is True
 
-    def test_non_entity_create_still_grants_admin(self):
-        """create_virtual_server (not an *_entity scope) still confers admin."""
-        assert _user_is_admin({"create_virtual_server": ["all"]}) is True
+    @pytest.mark.parametrize(
+        "action",
+        [
+            "create_virtual_server",
+            "modify_virtual_server",
+            "delete_virtual_server",
+        ],
+    )
+    def test_virtual_server_management_scope_does_not_grant_admin(self, action: str):
+        """Virtual-server management remains scoped to that asset family."""
+        assert _user_is_admin({action: ["all"]}) is False

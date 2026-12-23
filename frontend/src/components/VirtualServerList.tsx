@@ -56,7 +56,39 @@ const VirtualServerList: React.FC<VirtualServerListProps> = ({ onShowToast }) =>
   useEscapeKey(() => { setShowForm(false); setEditingPath(undefined); }, showForm);
   useEscapeKey(() => { setDeleteTarget(null); setTypedName(''); }, !!deleteTarget);
 
-  const canModify = user?.can_modify_servers || user?.is_admin || false;
+  // Virtual-server management is its own grant, separate from modifying
+  // registered servers: ``can_modify_servers`` does NOT unlock these routes (the
+  // server rejects it), while ``create_/modify_/delete_virtual_server`` does --
+  // for a non-admin, only on the virtual servers they created. Mirror both rules
+  // so the UI never offers an action the server would answer with 403.
+  const isRegistryAdmin = Boolean(user?.is_admin);
+  const grants = user?.ui_permissions ?? {};
+  const canCreateVirtual =
+    isRegistryAdmin || (grants.create_virtual_server?.length ?? 0) > 0;
+  const canModifyVirtual =
+    isRegistryAdmin || (grants.modify_virtual_server?.length ?? 0) > 0;
+  const canDeleteVirtual =
+    isRegistryAdmin || (grants.delete_virtual_server?.length ?? 0) > 0;
+  // ``manage_all_virtual_server`` releases the owner pin for update/toggle ONLY
+  // (the server still rejects a cross-owner delete), so it widens the edit
+  // affordance but never the trash one.
+  const canManageOthers =
+    isRegistryAdmin ||
+    (grants.manage_all_virtual_server?.some((grant) => grant === 'all' || grant === '*') ?? false);
+  const grantAllowsPath = (permission: string, path: string) =>
+    (grants[permission] ?? []).some(
+      (grant) => grant === 'all' || grant === '*' || grant.replace(/^\/+/, '') === path.replace(/^\/+/, ''),
+    );
+  const ownsOrAdmin = (server: VirtualServerInfo) =>
+    isRegistryAdmin || server.created_by === user?.username;
+  const canModifyRow = (server: VirtualServerInfo, allowed: boolean) =>
+    allowed &&
+    grantAllowsPath('modify_virtual_server', server.path) &&
+    (ownsOrAdmin(server) || canManageOthers);
+  const canDeleteRow = (server: VirtualServerInfo, allowed: boolean) =>
+    allowed &&
+    grantAllowsPath('delete_virtual_server', server.path) &&
+    ownsOrAdmin(server);
 
   // Fetch full config when editing
   const { virtualServer: editingServer, loading: editingServerLoading } = useVirtualServer(editingPath);
@@ -210,7 +242,7 @@ const VirtualServerList: React.FC<VirtualServerListProps> = ({ onShowToast }) =>
           >
             <ArrowPathIcon className="h-5 w-5" />
           </button>
-          {canModify && (
+          {canCreateVirtual && (
             <button
               onClick={handleCreate}
               className="flex items-center px-4 py-2 bg-virtual-600 text-white rounded-lg
@@ -259,7 +291,7 @@ const VirtualServerList: React.FC<VirtualServerListProps> = ({ onShowToast }) =>
               ? 'Try a different search term'
               : 'Create a virtual server to aggregate tools from multiple backends'}
           </p>
-          {!searchQuery && canModify && (
+          {!searchQuery && canCreateVirtual && (
             <button
               onClick={handleCreate}
               className="px-4 py-2 bg-virtual-600 text-white rounded-lg hover:bg-virtual-700"
@@ -349,50 +381,57 @@ const VirtualServerList: React.FC<VirtualServerListProps> = ({ onShowToast }) =>
                   </td>
                   <td className="px-4 py-4 whitespace-nowrap text-right">
                     <div className="flex items-center justify-end gap-2">
-                      {canModify && (
+                      {(canModifyRow(server, canModifyVirtual) ||
+                        canDeleteRow(server, canDeleteVirtual)) && (
                         <>
-                          <label className="relative inline-flex items-center cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={server.is_enabled}
-                              onChange={(e) =>
-                                handleToggle(server.path, e.target.checked)
-                              }
-                              className="sr-only peer"
-                              aria-label={`Enable ${server.server_name}`}
-                            />
-                            <div
-                              className={`relative w-9 h-5 rounded-full transition-colors duration-200 ${
-                                server.is_enabled
-                                  ? 'bg-virtual-600'
-                                  : 'bg-gray-300 dark:bg-gray-600'
-                              }`}
+                          {canModifyRow(server, canModifyVirtual) && (
+                            <>
+                              <label className="relative inline-flex items-center cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={server.is_enabled}
+                                  onChange={(e) =>
+                                    handleToggle(server.path, e.target.checked)
+                                  }
+                                  className="sr-only peer"
+                                  aria-label={`Enable ${server.server_name}`}
+                                />
+                                <div
+                                  className={`relative w-9 h-5 rounded-full transition-colors duration-200 ${
+                                    server.is_enabled
+                                      ? 'bg-virtual-600'
+                                      : 'bg-gray-300 dark:bg-gray-600'
+                                  }`}
+                                >
+                                  <div
+                                    className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform duration-200 ${
+                                      server.is_enabled
+                                        ? 'translate-x-4'
+                                        : 'translate-x-0'
+                                    }`}
+                                  />
+                                </div>
+                              </label>
+                              <button
+                                onClick={() => handleEdit(server)}
+                                className="px-3 py-1 text-xs font-medium text-virtual-700 dark:text-virtual-300
+                                           bg-virtual-50 dark:bg-virtual-900/20 rounded hover:bg-virtual-100
+                                           dark:hover:bg-virtual-900/40 transition-colors"
+                              >
+                                Edit
+                              </button>
+                            </>
+                          )}
+                          {canDeleteRow(server, canDeleteVirtual) && (
+                            <button
+                              onClick={() => setDeleteTarget(server)}
+                              className="px-3 py-1 text-xs font-medium text-danger-700 dark:text-danger-300
+                                         bg-danger-50 dark:bg-danger-900/20 rounded hover:bg-danger-100
+                                         dark:hover:bg-danger-900/40 transition-colors"
                             >
-                              <div
-                                className={`absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform duration-200 ${
-                                  server.is_enabled
-                                    ? 'translate-x-4'
-                                    : 'translate-x-0'
-                                }`}
-                              />
-                            </div>
-                          </label>
-                          <button
-                            onClick={() => handleEdit(server)}
-                            className="px-3 py-1 text-xs font-medium text-virtual-700 dark:text-virtual-300
-                                       bg-virtual-50 dark:bg-virtual-900/20 rounded hover:bg-virtual-100
-                                       dark:hover:bg-virtual-900/40 transition-colors"
-                          >
-                            Edit
-                          </button>
-                          <button
-                            onClick={() => setDeleteTarget(server)}
-                            className="px-3 py-1 text-xs font-medium text-danger-700 dark:text-danger-300
-                                       bg-danger-50 dark:bg-danger-900/20 rounded hover:bg-danger-100
-                                       dark:hover:bg-danger-900/40 transition-colors"
-                          >
-                            Delete
-                          </button>
+                              Delete
+                            </button>
+                          )}
                         </>
                       )}
                     </div>

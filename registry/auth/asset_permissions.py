@@ -66,6 +66,22 @@ VIEW_ALL_SKILL_CONTENT_DENIED: str = (
     "skill, so only users the skill is shared with can read its content."
 )
 
+# Cross-OWNER virtual-server management. ``modify_virtual_server`` says the
+# holder may manage virtual servers; the routes then pin every mutation to the
+# caller's own records (``_require_owner_or_admin``). A business manager who must
+# also fix their team's aggregations needs that owner restriction lifted for ONE
+# asset family, and the only grant that used to lift it was ``is_admin`` -- which
+# also makes them administrator over servers, agents and skills.
+#
+# This key exists instead. ``manage_`` matches no ADMIN_ACTION_PREFIXES, so
+# is_admin_conferring_action rejects it and a holder stays a non-admin. It is
+# deliberately NOT part of ``_SCOPE_NAMES``: it is not a per-asset scope, so
+# ``user_has_asset_permission`` never consults it, and it grants nothing outside
+# virtual servers -- no delete of another user's record, no publish, no MCP
+# server, agent or skill.
+MANAGE_ALL_VIRTUAL_SERVER_PERMISSION: str = "manage_all_virtual_server"
+MANAGE_ALL_VIRTUAL_SERVER_GRANTS: frozenset[str] = frozenset({"all", "*"})
+
 # (family, action) -> the EXACT on-disk ui_permission key. These strings match
 # what is persisted in the scope store today; do not "fix" them here (see the
 # module docstring). custom_entity is intentionally ABSENT: its keys are
@@ -208,6 +224,36 @@ def can_view_all(
     if not user_context:
         return False
     return ui_permissions_grant_view_all(user_context.get("ui_permissions"))
+
+
+def can_manage_all_virtual_servers(
+    user_context: dict | None,
+) -> bool:
+    """Return True if this caller may mutate virtual servers they do not own.
+
+    Exactly the ``view_all`` shape, narrowed to one asset family and to writes:
+    only the wildcard ``["all"]`` or ``["*"]`` grant counts. A named resource
+    list, a bare string or any other shape grants nothing (fail closed).
+
+    This lifts ONLY the owner restriction. A caller still has to hold
+    ``modify_virtual_server`` to reach a mutation route at all, and still has to
+    hold ``create_virtual_server``/``delete_virtual_server`` for those verbs -- so
+    a manager cannot publish or delete on someone else's behalf.
+
+    Args:
+        user_context: The authenticated request context.
+
+    Returns:
+        True if the caller holds ``manage_all_virtual_server`` with a wildcard.
+    """
+    if not user_context:
+        return False
+    granted = (user_context.get("ui_permissions") or {}).get(
+        MANAGE_ALL_VIRTUAL_SERVER_PERMISSION
+    )
+    return isinstance(granted, list) and any(
+        grant in MANAGE_ALL_VIRTUAL_SERVER_GRANTS for grant in granted
+    )
 
 
 def user_can_discover_asset(

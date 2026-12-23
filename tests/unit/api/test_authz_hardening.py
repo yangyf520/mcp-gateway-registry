@@ -229,8 +229,8 @@ class TestHealthHttpRequiresAuth:
 
 
 @pytest.mark.unit
-class TestVirtualServerCrudAdminOnly:
-    """Virtual-server CRUD must require an actual admin, not an execute scope."""
+class TestVirtualServerCrudPermissions:
+    """Virtual-server CRUD must require admin or explicit virtual permissions."""
 
     _CREATE_BODY = {"server_name": "aggregator", "description": "d"}
     _UPDATE_BODY = {"server_name": "aggregator", "description": "d"}

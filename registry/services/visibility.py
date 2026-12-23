@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..auth.asset_permissions import can_view_all
+from ..auth.asset_permissions import can_manage_all_virtual_servers, can_view_all
 from ..core.config import DeploymentMode, settings
 from ..exceptions import UrlValidationError
 from ..schemas.agent_models import AgentInterface
@@ -436,6 +436,11 @@ def user_can_list_virtual_server(
     grants. ``honor_view_all`` lets a READ caller admit view_all holders
     (issue #2099); it defaults to False so a write never gets the bypass.
 
+    ``manage_all_virtual_server`` holders are admitted unconditionally: they
+    mutate virtual servers they did not create, so a grant they cannot SEE would
+    be unusable. Unlike view_all this is not read-only, but it stays confined to
+    the virtual-server family -- it never opens an MCP server, agent or skill.
+
     Args:
         user_context: Authenticated user context.
         virtual_path: Virtual server path (``/virtual/<slug>``).
@@ -448,9 +453,18 @@ def user_can_list_virtual_server(
         return True
     ui_permissions = user_context.get("ui_permissions", {})
     list_virtual_perms = ui_permissions.get("list_virtual_server", [])
-    if user_context.get("is_admin") or "all" in list_virtual_perms:
+    if user_context.get("is_admin") or any(
+        isinstance(grant, str) and grant in {"all", "*"}
+        for grant in list_virtual_perms
+    ):
         return True
-    normalized_perms = {p.strip("/") for p in list_virtual_perms}
+    if can_manage_all_virtual_servers(user_context):
+        return True
+    normalized_perms = {
+        p.strip("/")
+        for p in list_virtual_perms
+        if isinstance(p, str)
+    }
     return virtual_path.strip("/") in normalized_perms
 
 

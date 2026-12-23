@@ -21,9 +21,14 @@ from fastapi import (
 from pydantic import BaseModel
 
 from ..audit.context import set_audit_action
-from ..auth.asset_permissions import can_view_all
+from ..auth.asset_permissions import (
+    MANAGE_ALL_VIRTUAL_SERVER_PERMISSION,
+    can_manage_all_virtual_servers,
+    can_view_all,
+)
 from ..auth.csrf import verify_csrf_token_flexible
 from ..auth.dependencies import nginx_proxied_auth
+from ..auth.privileged_constants import ADMIN_GROUP_MARKERS
 from ..exceptions import (
     VirtualServerAlreadyExistsError,
     VirtualServerNotFoundError,
@@ -38,7 +43,10 @@ from ..schemas.virtual_server_models import (
 )
 from ..services.tool_catalog_service import get_tool_catalog_service
 from ..services.virtual_server_service import get_virtual_server_service
-from ..services.visibility import user_can_list_virtual_server
+from ..services.visibility import (
+    user_can_access_server_from_doc,
+    user_can_list_virtual_server,
+)
 
 # Configure logging
 logging.basicConfig(
@@ -51,42 +59,236 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _require_admin(
-    user_context: dict,
-) -> None:
-    """Check that the user is an actual registry administrator.
+# UI-permission keys that make the caller a virtual-server manager. Holding any
+# of them (as a non-admin) widens READ access to the virtual servers that caller
+# created -- without it they could publish a virtual server they then could not
+# see, edit or delete. Held separately from ``ADMIN_GROUP_MARKERS`` on purpose:
+# managing virtual servers is not registry administration.
+_VIRTUAL_SERVER_MANAGEMENT_ACTIONS: tuple[str, ...] = (
+    "create_virtual_server",
+    "modify_virtual_server",
+    "delete_virtual_server",
+)
 
-    Virtual server CRUD lets a caller aggregate tools from arbitrary backend
-    servers into a single virtual server, which sidesteps per-server
-    scope-based access control. That capability must therefore be restricted
-    to genuine administrators only.
+
+def _is_registry_admin(
+    user_context: dict,
+) -> bool:
+    """Return True when the caller is a genuine registry administrator.
+
+    Admin is the derived ``is_admin`` signal or explicit membership of an
+    administrator group/scope (``ADMIN_GROUP_MARKERS``, the same source the auth
+    server uses so the two cannot drift).
 
     A per-server ``*/execute`` scope (surfaced as ``can_modify_servers``) is
     deliberately NOT treated as admin-equivalent here: holding execute on one
-    backend must not grant the ability to mint virtual servers that pull in
-    other backends. Authorization fails closed -- anything short of an explicit
-    admin signal is denied.
+    backend must not count as registry administration.
+    """
+    if user_context.get("is_admin"):
+        return True
+
+    claimed = set(user_context.get("groups") or []) | set(user_context.get("scopes") or [])
+    return bool(ADMIN_GROUP_MARKERS & claimed)
+
+
+def _virtual_server_owner(
+    user_context: dict,
+) -> str:
+    """Return the username whose own virtual servers a scoped manager may read.
+
+    Empty when the caller is not a scoped manager: a registry admin needs no
+    ownership fallback (they already pass every grant check), and an ordinary
+    user gets none (so nothing widens for them).
 
     Args:
         user_context: Authenticated user context.
 
-    Raises:
-        HTTPException: 403 if the user is not an administrator.
+    Returns:
+        The caller's username when they hold a virtual-server management
+        permission and are not an admin, else ``""``.
     """
-    is_admin = user_context.get("is_admin", False)
+    if _is_registry_admin(user_context):
+        return ""
 
-    # Explicit admin group/scope membership is also accepted as an admin
-    # signal. can_modify_servers is intentionally excluded.
-    groups = user_context.get("groups", [])
-    scopes = user_context.get("scopes", [])
-    has_admin_group = "mcp-registry-admin" in groups
-    has_admin_scope = "mcp-registry-admin" in scopes
+    permissions = user_context.get("ui_permissions") or {}
+    if not any(permissions.get(action) for action in _VIRTUAL_SERVER_MANAGEMENT_ACTIONS):
+        return ""
+    return user_context.get("username") or ""
 
-    if not (is_admin or has_admin_group or has_admin_scope):
+
+def _require_virtual_server_action(
+    user_context: dict,
+    action: str,
+    normalized_path: str | None = None,
+) -> bool:
+    """Gate a virtual-server write on that action's own permission.
+
+    Virtual server CRUD aggregates tools from other backends, so it is not
+    implied by holding a per-server grant: the caller must either be a registry
+    administrator or explicitly hold ``action`` in its UI permissions. Callers
+    that mutate an existing virtual server must additionally pass
+    :func:`_require_owner_or_admin`, and callers that (re)declare mappings must
+    pass :func:`_require_backend_access`. Authorization fails closed.
+
+    Args:
+        user_context: Authenticated user context.
+        action: UI-permission key for the operation (e.g. ``create_virtual_server``).
+        normalized_path: Target path for path-scoped grants. If omitted, any
+            non-empty grant for the action is accepted.
+
+    Returns:
+        True when the caller is a registry administrator (owner-only checks are
+        skipped for that caller).
+
+    Raises:
+        HTTPException: 403 if the caller is neither admin nor holder of ``action``.
+    """
+    is_admin = _is_registry_admin(user_context)
+    permissions = (user_context.get("ui_permissions") or {}).get(action) or []
+
+    if not is_admin and not _virtual_server_grant_matches(permissions, normalized_path):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Administrator privileges required",
+            detail=f"Virtual server permission required: {action}",
         )
+    return is_admin
+
+
+def _virtual_server_grant_matches(
+    grants: object,
+    normalized_path: str | None,
+) -> bool:
+    """Return whether a virtual-server grant covers the target path.
+
+    ``all`` and ``*`` are accepted as whole-family grants. Other values are
+    matched as exact virtual-server paths after trimming a leading slash.
+    Invalid grant shapes fail closed.
+    """
+    if not isinstance(grants, list):
+        return False
+    if normalized_path is None:
+        return bool(grants)
+    target = normalized_path.strip("/")
+    for grant in grants:
+        if not isinstance(grant, str):
+            continue
+        value = grant.strip()
+        if value in {"all", "*"}:
+            return True
+        if value.strip("/") == target:
+            return True
+    return False
+
+
+def _require_owner_or_admin(
+    user_context: dict,
+    config: VirtualServerConfig,
+    *,
+    allow_cross_owner: bool = False,
+) -> None:
+    """Restrict a non-admin mutation to the virtual server they created.
+
+    Holding ``modify_virtual_server`` says the caller may manage virtual
+    servers, not anybody's. Without this, one grant holder could rewrite or
+    delete another user's aggregation.
+
+    ``allow_cross_owner`` is set only by routes that UPDATE a virtual server, and
+    it releases the owner pin solely for a holder of
+    ``manage_all_virtual_server`` -- a business manager who maintains their
+    team's aggregations without becoming registry admin. Callers that DELETE or
+    PUBLISH never pass it, so cross-owner management never destroys or creates
+    on someone else's behalf.
+
+    Args:
+        user_context: Authenticated user context.
+        config: The stored virtual server the mutation targets.
+        allow_cross_owner: True only on the update/toggle routes.
+
+    Raises:
+        HTTPException: 403 if a non-admin targets someone else's virtual server.
+    """
+    if _is_registry_admin(user_context):
+        return
+
+    owner = config.created_by or ""
+    caller = user_context.get("username") or ""
+    if owner == caller:
+        return
+    if allow_cross_owner and can_manage_all_virtual_servers(user_context):
+        logger.info(
+            f"Cross-owner virtual server mutation: {caller} updating {config.path} "
+            f"owned by {owner or 'nobody'} via {MANAGE_ALL_VIRTUAL_SERVER_PERMISSION}"
+        )
+        return
+    logger.warning(
+        f"User {caller or 'unknown'} denied {config.path} mutation: "
+        f"owned by {owner or 'nobody'}"
+    )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=f"Only the creator or an administrator may manage {config.path}",
+    )
+
+
+def _require_backend_access(
+    tool_mappings: list,
+    user_context: dict,
+) -> None:
+    """Refuse an aggregation that pulls in backends the caller cannot reach.
+
+    The data plane already prunes a virtual server's tools to what each caller
+    may reach, so an unmappable backend is not an escalation -- but accepting it
+    at write time would still let a caller probe which servers and tool names a
+    private backend has, through the validation errors of a mapping that could
+    never work. Requiring the caller's own access makes the grant meaningful and
+    closes that probe in one check.
+
+    Args:
+        tool_mappings: Backend tool mappings about to be stored.
+        user_context: Authenticated user context.
+
+    Raises:
+        HTTPException: 403 naming the first backend the caller may not access.
+    """
+    if _is_registry_admin(user_context):
+        return
+
+    for mapping in tool_mappings:
+        backend = mapping.backend_server_path
+        if not user_can_access_server_from_doc(backend, backend, user_context):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"No access to backend server '{backend}': a virtual server "
+                    "may only aggregate servers you can already access"
+                ),
+            )
+
+
+async def _load_virtual_server_or_404(
+    normalized_path: str,
+) -> VirtualServerConfig:
+    """Fetch the stored virtual server a mutation targets, or raise 404.
+
+    Uses 404 (not 403) for a missing record, matching the read routes' contract
+    of not disclosing paths the caller cannot see.
+
+    Args:
+        normalized_path: Virtual server path (``/virtual/<slug>``).
+
+    Returns:
+        The stored virtual server configuration.
+
+    Raises:
+        HTTPException: 404 if no virtual server exists at that path.
+    """
+    config = await get_virtual_server_service().get_virtual_server(normalized_path)
+    if not config:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Virtual server not found: {normalized_path}",
+        )
+    return config
 
 
 def _user_can_access_virtual_server(
@@ -112,7 +314,7 @@ def _user_can_access_virtual_server(
     return user_can_list_virtual_server(user_context, normalized_path)
 
 
-def _require_virtual_server_access(
+async def _require_virtual_server_access(
     user_context: dict,
     normalized_path: str,
     *,
@@ -124,19 +326,25 @@ def _require_virtual_server_access(
     holder of the read-only ``view_all`` permission (issue #2099) passes there.
     It defaults to False so the rate write can never pick up the bypass.
 
+    A scoped virtual-server manager also passes for a virtual server they
+    created, so the grant that lets them publish one lets them manage that one.
+
     Uses 404 (not 403) to avoid disclosing the existence of virtual servers
     the caller is not permitted to see, matching the list-filter contract.
 
     Args:
         user_context: Authenticated user context.
         normalized_path: Virtual server path (``/virtual/<slug>``).
+        honor_view_all: True only at read sites.
 
     Raises:
         HTTPException: 404 if access is denied.
     """
     if honor_view_all and can_view_all(user_context):
         return
-    if not _user_can_access_virtual_server(user_context, normalized_path):
+    if _user_can_access_virtual_server(user_context, normalized_path):
+        return
+    if not await _owns_virtual_server(user_context, normalized_path):
         logger.warning(
             f"User {user_context.get('username', 'unknown')} denied access to "
             f"virtual server {normalized_path}"
@@ -145,6 +353,27 @@ def _require_virtual_server_access(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Virtual server not found: {normalized_path}",
         )
+
+
+async def _owns_virtual_server(
+    user_context: dict,
+    normalized_path: str,
+) -> bool:
+    """Return True when the caller is a scoped manager who created this server.
+
+    Args:
+        user_context: Authenticated user context.
+        normalized_path: Virtual server path (``/virtual/<slug>``).
+
+    Returns:
+        False for a non-manager or an unknown/unowned record (fails closed).
+    """
+    owner = _virtual_server_owner(user_context)
+    if not owner:
+        return False
+
+    config = await get_virtual_server_service().get_virtual_server(normalized_path)
+    return bool(config and config.created_by == owner)
 
 
 _VALID_VIRTUAL_PATH_RE = re.compile(r"^/virtual/[a-z0-9]+(-[a-z0-9]+)*$")
@@ -192,6 +421,15 @@ def _normalize_virtual_path(
     return normalized
 
 
+def _create_virtual_server_path(request: CreateVirtualServerRequest) -> str:
+    """Resolve the path the service will use for a create request."""
+    if request.path:
+        return _normalize_virtual_path(request.path)
+    slug = re.sub(r"[^a-z0-9]+", "-", request.server_name.lower()).strip("-")
+    slug = re.sub(r"-+", "-", slug) or "virtual-server"
+    return f"/virtual/{slug}"
+
+
 # --- Virtual Server CRUD Endpoints ---
 # NOTE: Route order matters! Sub-resource routes (tools, toggle) must be
 # declared before the catch-all {vs_path:path} GET route to avoid the
@@ -210,19 +448,16 @@ async def list_virtual_servers(
     service = get_virtual_server_service()
     all_servers = await service.list_virtual_servers()
 
-    # Filter based on list_virtual_server permission
-    ui_permissions = user_context.get("ui_permissions", {})
-    list_virtual_perms = ui_permissions.get("list_virtual_server", [])
-
-    # Admin users or users with "all" permission see everything
-    # Admins, view_all holders (issue #2099) and "all" grants see every one.
-    if user_context.get("is_admin") or can_view_all(user_context) or "all" in list_virtual_perms:
-        filtered_servers = all_servers
-    else:
-        # Filter to only virtual servers the user has explicit permission for
-        # Permission values are virtual server paths like "/virtual/my-server"
-        normalized_perms = [p.strip("/") for p in list_virtual_perms]
-        filtered_servers = [s for s in all_servers if s.path.strip("/") in normalized_perms]
+    # Filter based on list_virtual_server permission. ONE canonical gate: the
+    # per-path helper, so a new bypass (manage_all_virtual_server) lands on the
+    # list and the detail route together instead of drifting apart.
+    owner = _virtual_server_owner(user_context)
+    filtered_servers = [
+        s
+        for s in all_servers
+        if user_can_list_virtual_server(user_context, s.path, honor_view_all=True)
+        or (owner and s.created_by == owner)
+    ]
 
     logger.info(
         f"Returning {len(filtered_servers)} virtual servers for user "
@@ -248,7 +483,7 @@ async def get_virtual_server_tools(
     Returns all tools with their final names, sources, and metadata.
     """
     normalized = _normalize_virtual_path(vs_path)
-    _require_virtual_server_access(user_context, normalized, honor_view_all=True)
+    await _require_virtual_server_access(user_context, normalized, honor_view_all=True)
     service = get_virtual_server_service()
 
     try:
@@ -291,7 +526,7 @@ async def rate_virtual_server(
     Requires authentication. Each user can have one rating per server.
     """
     normalized = _normalize_virtual_path(vs_path)
-    _require_virtual_server_access(user_context, normalized)
+    await _require_virtual_server_access(user_context, normalized)
     username = user_context.get("username", "anonymous")
 
     set_audit_action(
@@ -334,7 +569,7 @@ async def get_virtual_server_rating(
 ) -> dict:
     """Get rating information for a virtual server."""
     normalized = _normalize_virtual_path(vs_path)
-    _require_virtual_server_access(user_context, normalized, honor_view_all=True)
+    await _require_virtual_server_access(user_context, normalized, honor_view_all=True)
     service = get_virtual_server_service()
 
     try:
@@ -357,7 +592,7 @@ async def get_virtual_server(
 ) -> VirtualServerConfig:
     """Get detailed configuration for a virtual server."""
     normalized = _normalize_virtual_path(vs_path)
-    _require_virtual_server_access(user_context, normalized, honor_view_all=True)
+    await _require_virtual_server_access(user_context, normalized, honor_view_all=True)
     service = get_virtual_server_service()
     config = await service.get_virtual_server(normalized)
 
@@ -384,9 +619,16 @@ async def create_virtual_server(
 ) -> VirtualServerConfig:
     """Create a new virtual MCP server.
 
-    Requires administrator privileges.
+    Requires registry admin or the ``create_virtual_server`` permission, and (for
+    a non-admin) access to every backend being aggregated.
     """
-    _require_admin(user_context)
+    requested_path = _create_virtual_server_path(request)
+    _require_virtual_server_action(
+        user_context,
+        "create_virtual_server",
+        requested_path,
+    )
+    _require_backend_access(request.tool_mappings, user_context)
 
     set_audit_action(
         http_request,
@@ -441,10 +683,16 @@ async def update_virtual_server(
 ) -> VirtualServerConfig:
     """Update an existing virtual MCP server.
 
-    Requires administrator privileges.
+    Requires registry admin or the ``modify_virtual_server`` permission; a
+    non-admin may only update a virtual server they created, unless they hold
+    ``manage_all_virtual_server``.
     """
-    _require_admin(user_context)
     normalized = _normalize_virtual_path(vs_path)
+    _require_virtual_server_action(user_context, "modify_virtual_server", normalized)
+    existing = await _load_virtual_server_or_404(normalized)
+    _require_owner_or_admin(user_context, existing, allow_cross_owner=True)
+    if request.tool_mappings is not None:
+        _require_backend_access(request.tool_mappings, user_context)
 
     set_audit_action(
         http_request,
@@ -502,10 +750,13 @@ async def delete_virtual_server(
 ) -> None:
     """Delete a virtual MCP server.
 
-    Requires administrator privileges.
+    Requires registry admin or the ``delete_virtual_server`` permission; a
+    non-admin may only delete a virtual server they created.
     """
-    _require_admin(user_context)
     normalized = _normalize_virtual_path(vs_path)
+    _require_virtual_server_action(user_context, "delete_virtual_server", normalized)
+    existing = await _load_virtual_server_or_404(normalized)
+    _require_owner_or_admin(user_context, existing)
 
     set_audit_action(
         http_request,
@@ -545,11 +796,15 @@ async def toggle_virtual_server(
 ) -> dict:
     """Enable or disable a virtual MCP server.
 
-    Requires administrator privileges.
+    Requires registry admin or the ``modify_virtual_server`` permission; a
+    non-admin may only toggle a virtual server they created, unless they hold
+    ``manage_all_virtual_server``.
     Enabling triggers nginx configuration regeneration.
     """
-    _require_admin(user_context)
     normalized = _normalize_virtual_path(vs_path)
+    _require_virtual_server_action(user_context, "modify_virtual_server", normalized)
+    existing = await _load_virtual_server_or_404(normalized)
+    _require_owner_or_admin(user_context, existing, allow_cross_owner=True)
 
     set_audit_action(
         http_request,
