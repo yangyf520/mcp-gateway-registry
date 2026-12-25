@@ -168,6 +168,7 @@ import httpx
 from ..common.log_redaction import redact_url
 from ..exceptions import UrlValidationError
 from .branding_files import BRANDING_PATH_SEGMENT
+from .outbound_trace_context import outbound_trace_context_blocked
 
 if TYPE_CHECKING:
     from ..core.config import Settings
@@ -1125,6 +1126,73 @@ def normalize_url_identity(url: str) -> str:
     default_port = 443 if scheme == "https" else 80
     netloc = host_for_netloc if port in (None, default_port) else f"{host_for_netloc}:{port}"
     return urlunsplit((scheme, netloc, parsed.path or "/", parsed.query, ""))
+
+
+# A "." or ".." segment, plain or percent-encoded, between separators that may
+# also be encoded. A backend that decodes the path could resolve it out of the
+# base path the gateway appended it to.
+DOT_SEGMENT_RE: re.Pattern[str] = re.compile(
+    r"(^|/|%2f)(\.|%2e){1,2}(/|%2f|$)",
+    re.IGNORECASE,
+)
+
+
+def path_escapes_base(
+    path: str,
+) -> bool:
+    """Return True when a URL path could resolve outside the base it is appended to.
+
+    Catches "." and ".." segments, plain or percent-encoded, with "/" or "%2f"
+    separators, and a backslash in either form, which some servers treat as "/".
+    Works on a raw path (encoding intact) or a decoded one. A segment that only
+    contains dots among other characters (".well-known", "..b", "v1.2") passes.
+
+    Args:
+        path: The path, or the part of it after a trusted prefix.
+
+    Returns:
+        True if the path must be refused.
+    """
+    if DOT_SEGMENT_RE.search(path):
+        return True
+    return "\\" in path or "%5c" in path.lower()
+
+
+def decoded_subpath_reject_reason(
+    subpath: str,
+) -> str | None:
+    """Return why a caller sub-path is unsafe to append to a pinned upstream, or None.
+
+    The sub-path is the caller's part of a request path that the ASGI server
+    already decoded once. In front of the generic proxy hop, nginx decodes the
+    client path and re-escapes "%" before forwarding, and uvicorn decodes once
+    more, so a "%" left in the result means the client encoded the path twice.
+    Appending it would deliver that second layer to the backend as a live escape
+    such as "%2e%2e". A "?" or "#" would move part of the path into the query or
+    the fragment of the outbound URL. A control character (decoded from "%00",
+    "%0a" and the like) has no place in a URL path.
+
+    Args:
+        subpath: The caller's part of the path, after the registered prefix.
+
+    Returns:
+        A short reason for the log line, or None when the sub-path is safe.
+
+    Example:
+        >>> decoded_subpath_reject_reason("%2e%2e/admin")
+        'percent-encoded character'
+        >>> decoded_subpath_reject_reason("reports/2024") is None
+        True
+    """
+    if "%" in subpath:
+        return "percent-encoded character"
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in subpath):
+        return "control character"
+    if path_escapes_base(subpath):
+        return "dot segment or backslash"
+    if "?" in subpath or "#" in subpath:
+        return "query or fragment delimiter"
+    return None
 
 
 def _normalized_registered_path(path: str | None) -> str:
@@ -2248,10 +2316,14 @@ class GuardedTransport(_PinnedResolverMixin, httpx.HTTPTransport):
         self,
         request: httpx.Request,
     ) -> httpx.Response:
-        routed = self._route_request(request)
-        if routed.proxy_url is None:
-            return super().handle_request(routed.request)
-        return self._proxy_delegate(routed.proxy_url).handle_request(routed.request)
+        # A registrant URL gets no trace context from the gateway (see
+        # outbound_trace_context): the httpx instrumentation's inject runs inside
+        # super().handle_request and the delegate, so both see the block.
+        with outbound_trace_context_blocked():
+            routed = self._route_request(request)
+            if routed.proxy_url is None:
+                return super().handle_request(routed.request)
+            return self._proxy_delegate(routed.proxy_url).handle_request(routed.request)
 
     def close(self) -> None:
         for delegate in list(self._proxy_delegates.values()):
@@ -2336,11 +2408,14 @@ class GuardedAsyncTransport(
         self,
         request: httpx.Request,
     ) -> httpx.Response:
-        routed = await self._route_request_async(request)
-        if routed.proxy_url is None:
-            return await super().handle_async_request(routed.request)
-        delegate = self._proxy_delegate(routed.proxy_url)
-        return await delegate.handle_async_request(routed.request)
+        # A registrant URL gets no trace context from the gateway (see
+        # outbound_trace_context), unless a proxy hop the operator opted in allowed it.
+        with outbound_trace_context_blocked():
+            routed = await self._route_request_async(request)
+            if routed.proxy_url is None:
+                return await super().handle_async_request(routed.request)
+            delegate = self._proxy_delegate(routed.proxy_url)
+            return await delegate.handle_async_request(routed.request)
 
     async def aclose(self) -> None:
         await self._aclose_proxy_delegates()

@@ -175,6 +175,7 @@ Authorization: Bearer <gateway token>
 3. **nginx forwards to the internal hop** with the internal token attached. The hop verifies it and takes the entity identity and backend URL from the claims, never from a caller header.
 4. **The hop builds the outbound request.** It keeps a positive allowlist of protocol headers, strips the whole gateway-internal set, fetches the entity's stored credential when it has one, merges operator and caller headers, and refuses to forward a bearer equal to the gateway's own.
 5. **The hop fetches the backend** over a client pinned to the addresses resolved at registration, then returns the response — buffered, or chunk by chunk when the entity is configured to stream.
+6. **The hop scrubs stored header values from the response.** When it attached operator headers, it replaces any copy of their values in the response body or headers with `[REDACTED]`, as OpenAPI MCP servers do. A streaming route with stored headers is read decoded for this, so the gateway removes the backend's `Content-Encoding` and `Content-Length` from what it relays.
 
 Two consequences to hold on to. The caller's identity stops at step 2, so the backend sees the gateway rather than the user unless you use the per-user vault. And the backend address is fixed at registration, so a DNS answer that changes later cannot move the request.
 
@@ -240,6 +241,8 @@ uv run python api/registry_management.py \
 The trailing slash belongs to the URL. The generated nginx location ends in one, so a request to the bare path answers 301, and a client following that redirect turns a POST into a GET.
 
 Whatever a caller appends travels to the backend. `GET /gateway/skill/pdf/README.md` fetches `README.md` from the target origin. A caller cannot escape the route prefix with `..`, a scheme, or userinfo.
+
+The gateway refuses an appended path that holds a `.` or `..` segment in any encoding, a backslash, a control character, a `?` or `#` sent as `%3F` or `%23`, or any percent-escape that survives nginx's decoding (a double-encoded path such as `%252e%252e`). The request gets a 401 before the gateway attaches any stored upstream header. One consequence: a caller cannot deliver a literal percent-escape such as `%2F` inside a path segment, because nginx decodes a single `%2F` into `/` and the gateway refuses the double-encoded form. Register a target whose API expects an encoded slash with that part of the path fixed in the target URL, or pass the value as a query parameter.
 
 ### Telling callers how to use it
 
@@ -531,7 +534,9 @@ Four rules:
 
 ### Repoint a backend
 
-Change `proxy_target_url` and the registry re-validates the new target and re-pins its addresses. If the host changed, it also **clears stored upstream headers**, so a credential registered for the old host cannot be sent to the new one. Re-register the credential after a repoint.
+Change `proxy_target_url` and the registry re-validates the new target and re-pins its addresses. If the target changed (scheme, host, port, path or query), the registry also **clears the credentials stored for the old target**, so they cannot be sent to the new one. Re-enter them after a repoint.
+
+For an MCP server, any change to an outbound URL counts: `proxy_pass_url`, `proxy_target_url`, `mcp_endpoint` or `sse_endpoint`. The registry clears the custom headers, the backend credential (`auth_credential_encrypted`), the backend OAuth (client credentials) configuration, and an `obo_exchange` egress configuration, which an admin then has to set up again. This happens whoever makes the change, the owner and admins included, unless the same request supplies a new credential. Host case and an explicit default port do not count as a change; a trailing slash does. The edit form's response includes `"credentials_cleared": true` when this happened.
 
 For an A2A agent, changing `url` counts as a repoint, since the target falls back to it.
 

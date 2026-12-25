@@ -61,6 +61,20 @@ pdftotext document.pdf output.txt
 ```
 ```
 
+With `SKILL_FRONTMATTER_VALIDATION_ENABLED=true` (off by default), the registry checks this frontmatter when you register a skill and when an update changes the SKILL.md URL. A failed check returns HTTP 400 with the reasons:
+
+- `name` must equal the name of the folder that holds SKILL.md. For `.../skills/pdf-processing/SKILL.md` the name is `pdf-processing`, and the match is exact, including case. A SKILL.md at the root of its repository has no folder, so the name is not compared there.
+- `name` must also equal the name the skill is registered under.
+- `description` must not be empty.
+- The frontmatter must be one the [MCP Skills extension](skills-over-mcp.md) can list: no unquoted value that YAML versions read differently (such as `yes` or `off`), no more than 8 KB, and `metadata` a mapping if present.
+- The file must start with a `---` frontmatter block of plain YAML. The registry reads `name` and `description` from that block only, not from a heading or the first paragraph.
+
+With the setting off, none of these checks run. The skill registers, and the extension leaves out a skill whose frontmatter fails them. See [Skill is missing from the MCP Skills list](#skill-is-missing-from-the-mcp-skills-list).
+
+Whether the setting is on or off, if the request sets no `version` the registry stores the frontmatter `version`, or `metadata.version` when there is no top-level one. A `version` in the request takes precedence, and the registry logs a warning when the two differ. On update, the frontmatter version is stored only when neither the update nor the skill already has a version. A frontmatter version longer than 32 characters is refused with the setting on and ignored with it off.
+
+Skills registered before the setting was turned on are not revalidated.
+
 ### Step 2: Register the Skill
 
 **Using the UI:**
@@ -117,9 +131,67 @@ For custom curl commands with query parameters (e.g., `include_disabled`, `tag`)
 
 **UI:** Click the edit (pencil) icon on a skill card.
 
-If an update changes the SKILL.md URL, the registry fetches the new SKILL.md and its companion files before it saves, and rebuilds the content hashes it uses for drift detection. If the new SKILL.md cannot be fetched, the update fails with HTTP 400 and the skill keeps its previous source. An update that leaves the URL unchanged fetches nothing.
+A skill cannot be renamed. An update with a different `name` returns HTTP 400. To rename a skill, delete it and register it again. An update that collides with another skill's name or id returns HTTP 409.
+
+If an update changes the SKILL.md URL, the registry fetches the new SKILL.md and its companion files before it saves, and rebuilds the content hashes it uses for drift detection. If the new SKILL.md cannot be fetched, the update fails with HTTP 400 and the skill keeps its previous source. With frontmatter validation on, the new SKILL.md must pass the same checks as a registration (see Step 1), or the update fails with HTTP 400. If the new URL is on a different host, the stored credential is cleared unless the same request sends one, so a token given for one host never goes to another.
+
+An update that leaves the URL unchanged fetches nothing, unless it sets `accept_new_content` (below).
 
 To pin a skill to an exact revision, use a GitHub permalink with the full 40-character commit SHA, for example `https://github.com/org/repo/blob/<commit-sha>/skills/pdf-processing/SKILL.md`, or the matching `raw.githubusercontent.com/org/repo/<commit-sha>/...` URL. To move the skill to a newer revision, update the URL to the new commit SHA. A branch URL such as `.../blob/main/...` tracks the branch: pushing to it changes the content without changing the URL, so drift detection flags the change and disables the skill.
+
+#### Accept new content at the same URL
+
+When a skill registered from a branch has drifted, accept the content that is at the source now.
+
+**UI:** open the skill. Its content view says the content changed at the source and shows an **Accept new content** button to users who can edit the skill. Choose it, then **Check again** after a few seconds to see the content once its scan passes.
+
+**API:** send the update with `accept_new_content: true`:
+
+```bash
+curl -X PUT "$REGISTRY_URL/api/skills/pdf-processing" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "pdf-processing",
+    "description": "Extract text and tables from PDF files",
+    "skill_md_url": "https://github.com/org/repo/blob/main/skills/pdf-processing/SKILL.md",
+    "accept_new_content": true
+  }'
+```
+
+The registry then:
+
+1. Fetches SKILL.md and every companion file once, and records their hashes as the new baseline. The drift flags and the `content-drifted` tag are cleared.
+2. Withholds the content while it runs the security scan on exactly those bytes, every file included. Reads return HTTP 409 until the scan finishes, usually within seconds.
+3. Releases the content when the scan passes. If drift had disabled the skill, the skill is enabled again, but only when the caller may toggle it (the `toggle_skill` permission). A skill that someone disabled for another reason stays disabled.
+4. Keeps the content withheld if the scan fails, and tags the skill `security-pending`. Fix the content at the source and accept again.
+
+If an admin judges a failed scan's findings to be false positives, they can release that content anyway: in the UI with **Release after review** in the skill's content view, or with `POST /api/skills/{path}/release-reviewed` and a body of `{"reason": "..."}` (10 to 500 characters). The registry serves the content with scan state `reviewed`, clears `security-pending`, enables the skill, and stores the admin, the time and the reason on the baseline and in the audit log. The release covers only the content that was scanned: accepting new content, a URL change or a rescan replaces it, and the new content needs its own scan.
+
+The response is the skill as saved, before the scan. Poll `GET /api/skills/{path}` for `is_enabled`, or `GET /api/skills/{path}/security-scan` for the result.
+
+| Situation | Response |
+|-----------|----------|
+| The source cannot be fetched | 400, nothing saved |
+| The skill has more than 512 files, more than 16 MiB in total, or one file over 5 MiB | 400, nothing saved |
+| Frontmatter validation is on and the new SKILL.md fails it | 400, nothing saved |
+| The skill's SKILL.md is stored in the registry (federated skills) | 400, there is no source to fetch |
+| A scan of an earlier accept has not finished | 409, try again when it finishes (a scan that never finished can be retried after 15 minutes) |
+| `SKILL_UPDATE_REFETCH_ENABLED=false` | 400, accepting new content is turned off |
+
+The `content-drifted` and `security-pending` tags are managed by the registry: an update cannot remove them by leaving them out of `tags`.
+
+#### What a reader is served
+
+Every content read (`GET /api/skills/{path}/content`, the AI Registry tools' skill tools, and the MCP Skills extension) gets the bytes only when all of these hold:
+
+- The skill has not drifted.
+- Its content is not waiting for a scan, and did not fail one.
+- The skill is enabled. Its owner and admins can still read a disabled skill.
+- The bytes fetched for this read match the baseline hash of that file. A mismatch is recorded as drift, disables the skill, and returns 409 without the bytes.
+- The file has a hash in the baseline. A manifest file without one returns 409; run `POST /api/skills/{path}/refresh-resources` or accept new content.
+
+Skills registered before content baselines existed have no hashes and are served as before; register them again or run the baseline backfill described in [Serving Skills to MCP Apps](skills-over-mcp.md).
 
 **API:** For update endpoints, see the OpenAPI specification at [api/openapi.json](../api/openapi.json).
 
@@ -232,6 +304,10 @@ Response example:
 }
 ```
 
+## Serving Skills to MCP Apps
+
+The AI Registry tools server can list skills to apps that support the MCP Skills extension (SEP-2640), such as Claude Code, so the model sees relevant skills without searching. See [Skills over MCP](skills-over-mcp.md) for how to turn it on and which apps work.
+
 ## Viewing Skill Content
 
 ### View SKILL.md Content
@@ -244,6 +320,11 @@ The modal displays:
 - Links to GitHub source
 - Copy and download buttons
 
+The registry reads the frontmatter with the same YAML parser it uses at registration, and the modal renders what it
+returns. Folded (`>`) and literal (`|`) descriptions show their text with the whitespace YAML gives them, lists show one
+item per line, and nested maps such as `metadata` show as a nested table. If the registry cannot parse the frontmatter (
+for example, it is not valid YAML), the modal shows it as written above the markdown.
+
 **CLI:**
 ```bash
 uv run python api/registry_management.py \
@@ -252,13 +333,17 @@ uv run python api/registry_management.py \
   skill-content --path pdf-processing
 ```
 
-Response example:
+API response example (`GET /api/skills/{path}/content?include_frontmatter=true`):
 ```json
 {
-  "content": "---\nname: pdf-processing\n...",
-  "url": "https://raw.githubusercontent.com/org/repo/main/skills/pdf-processing/SKILL.md"
+  "content": "---\nname: pdf-processing\ndescription: >\n  Extract text\n  from PDFs.\n---\n# PDF Processing\n...",
+  "url": "https://raw.githubusercontent.com/org/repo/main/skills/pdf-processing/SKILL.md",
+  "frontmatter": {"name": "pdf-processing", "description": "Extract text from PDFs.\n"},
+  "frontmatter_block": "---\nname: pdf-processing\ndescription: >\n  Extract text\n  from PDFs.\n---\n"
 }
 ```
+
+`content` is always the whole file, unchanged. The `frontmatter` and `frontmatter_block` fields appear only with `include_frontmatter=true`, which the UI sends. `frontmatter` is the parsed leading `---` block, or `null` when the file has none or the registry cannot parse it. `frontmatter_block` is that block exactly as `content` starts with it, marker lines included, or `null` when there is no block, so the markdown body is the rest of `content`. Both fields are left out for a file longer than 524,288 characters, and companion resource responses (`?resource=`) never carry them.
 
 ### Fetch Companion Resources
 
@@ -405,6 +490,25 @@ See [Cursor Agent Skills Documentation](https://cursor.com/docs/context/skills) 
 1. **Invalid URL**: Ensure the URL points to a valid SKILL.md file
 2. **Name conflict**: Skill names must be unique
 3. **Invalid name format**: Names must be lowercase alphanumeric with hyphens
+4. **Frontmatter rejected (HTTP 400)**: Only with `SKILL_FRONTMATTER_VALIDATION_ENABLED=true`. The response lists each failed check. See [Step 1](#step-1-create-a-skillmd-file)
+
+### Skill is missing from the MCP Skills list
+
+With frontmatter validation off, a skill whose SKILL.md frontmatter has the wrong name or an unservable value registers normally but does not appear in `skills/list`. Ask the registry why:
+
+```bash
+uv run python api/registry_management.py skill-mcp-status --path pdf-processing
+```
+
+| Reason | Cause | Fix |
+|--------|-------|-----|
+| `name_mismatch` | The frontmatter `name` differs from the registry name | Make them equal, then update the skill |
+| `frontmatter_ambiguous` | An unquoted value such as `yes`, `off` or `1.10` that YAML versions read differently | Quote the value |
+| `frontmatter_too_large` | Frontmatter over 8 KB | Move detail into the body |
+| `frontmatter_invalid` | A field breaks the Agent Skills format, for example `metadata` is not a mapping | Fix the field |
+| `frontmatter_unparsable`, `no_frontmatter` | Invalid YAML, an alias or tag, or no leading `---` block | Fix the block |
+
+To list every skipped skill with its reason, run `skill-mcp-manifests --show-skipped`. A fix in SKILL.md takes effect after you re-register the skill or update it with a changed SKILL.md URL, which rebuilds the baseline. See [Skills over MCP](skills-over-mcp.md#why-a-skill-is-left-out) for the other reasons.
 
 ### Skill Shows as Unhealthy
 
@@ -424,6 +528,8 @@ See [Cursor Agent Skills Documentation](https://cursor.com/docs/context/skills) 
 1. **CORS**: The registry proxies content to avoid CORS issues
 2. **Health check**: Verify the skill is healthy first
 3. **Network**: Check network connectivity to the source
+4. **HTTP 409**: The content is withheld. The message says why: it drifted (accept the new content), it is waiting for its security scan (wait), it failed the scan (fix it at the source and accept again), or a file has no baseline hash (refresh the skill's resources). See [What a reader is served](#what-a-reader-is-served).
+5. **HTTP 403 "This skill is disabled"**: Only the owner and admins can read a disabled skill's content.
 
 ## Best Practices
 

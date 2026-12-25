@@ -190,6 +190,9 @@ module "mcp_gateway" {
   # Search query logging (debug only)
   search_log_query_text = var.search_log_query_text
 
+  # MCP Skills extension on the mcpgw server (skills/list, skills/get, skill://)
+  mcpgw_skills_extension_enabled = var.mcpgw_skills_extension_enabled
+
   # Security scanning configuration
   security_scan_enabled          = var.security_scan_enabled
   security_scan_on_registration  = var.security_scan_on_registration
@@ -295,6 +298,15 @@ module "mcp_gateway" {
   # Caller-supplied asset id (issue #1276)
   allow_caller_supplied_asset_id = var.allow_caller_supplied_asset_id
 
+  # SKILL.md frontmatter validation on skill register and update
+  skill_frontmatter_validation_enabled = var.skill_frontmatter_validation_enabled
+
+  # Accept new skill content at an unchanged URL (issue #2200)
+  skill_update_refetch_enabled = var.skill_update_refetch_enabled
+
+  # Search: exact matches for hyphenated and dotted query terms first (issue #2184)
+  search_exact_term_first_enabled = var.search_exact_term_first_enabled
+
   # Registration gate / admission control (issue #809)
   registration_gate_enabled              = var.registration_gate_enabled
   registration_gate_url                  = var.registration_gate_url
@@ -363,6 +375,9 @@ module "mcp_gateway" {
   mcp_proxy_max_body_bytes      = var.mcp_proxy_max_body_bytes
   mcp_proxy_timeout             = var.mcp_proxy_timeout
   tool_filter_audit_log_level   = var.tool_filter_audit_log_level
+
+  # Send the gateway's trace context on proxied requests to backends (off by default)
+  propagate_trace_context_to_backends = var.propagate_trace_context_to_backends
 
   internal_token_ttl_seconds    = var.internal_token_ttl_seconds
   internal_token_leeway_seconds = var.internal_token_leeway_seconds
@@ -479,6 +494,9 @@ module "mcp_gateway" {
   ide_oauth_client_id     = var.ide_oauth_client_id
   ide_oauth_callback_port = var.ide_oauth_callback_port
   ide_connect_scope       = var.ide_connect_scope
+
+  # Per-server PRM for every enabled server on every auth provider (opt-in)
+  per_server_prm_all_providers = var.per_server_prm_all_providers
 
   # Extra environment variables for custom configuration (Issue #1000)
   registry_extra_env    = var.registry_extra_env

@@ -842,6 +842,58 @@ def test_obo_location_block_sets_per_server_resource_metadata(nginx_service):
 
 
 @pytest.mark.unit
+def test_per_server_prm_toggle_adds_override_for_lenient_plain_server(nginx_service):
+    """With per_server_prm_all_providers on, a plain server on a lenient IdP
+    (Keycloak) also overrides
+    $mcp_resource_metadata with its per-server PRM, so spec-strict clients get
+    the path-qualified challenge instead of the gateway-wide one."""
+    import registry.api.wellknown_routes as wkr
+    import registry.core.nginx_service as ns
+
+    ns.settings.registry_url = "https://gw.example.com"
+    server_info = {
+        "proxy_pass_url": "http://localhost:8000/mcp",
+        "supported_transports": ["streamable-http"],
+        "egress_auth_mode": "none",
+    }
+
+    with (
+        patch.object(wkr.settings, "per_server_prm_all_providers", True),
+        patch.object(wkr.settings, "auth_provider", "keycloak"),
+    ):
+        blocks = nginx_service._generate_transport_location_blocks("/demo", server_info)
+
+    assert len(blocks) == 1
+    assert "set $mcp_resource_metadata " in blocks[0]
+    assert "oauth-protected-resource/demo" in blocks[0]
+
+
+@pytest.mark.unit
+def test_per_server_prm_toggle_off_keeps_lenient_plain_server_on_global_prm(nginx_service):
+    """REGRESSION GUARD: with the toggle off (the shipped default) a plain
+    Keycloak server's location must NOT override $mcp_resource_metadata; the
+    401 keeps pointing at the gateway-wide PRM (unchanged behavior)."""
+    import registry.api.wellknown_routes as wkr
+    import registry.core.nginx_service as ns
+
+    ns.settings.registry_url = "https://gw.example.com"
+    server_info = {
+        "proxy_pass_url": "http://localhost:8000/mcp",
+        "supported_transports": ["streamable-http"],
+        "egress_auth_mode": "none",
+    }
+
+    with (
+        patch.object(wkr.settings, "per_server_prm_all_providers", False),
+        patch.object(wkr.settings, "auth_provider", "keycloak"),
+    ):
+        blocks = nginx_service._generate_transport_location_blocks("/demo", server_info)
+
+    assert len(blocks) == 1
+    assert "set $mcp_resource_metadata" not in blocks[0]
+
+
+@pytest.mark.unit
 def test_obo_location_block_sanitizes_hostile_path(nginx_service):
     """Defense-in-depth: a hostile persisted path (pre-validator legacy data) must
     not break out of the quoted `set $mcp_resource_metadata "..."` directive.
@@ -3400,3 +3452,69 @@ def test_keycloak_canonical_prefix_cannot_replace_gateway_namespace(conf_path, p
             f"https://gateway.example.com{prefix}",
             "mcp-gateway",
         )
+
+
+# =============================================================================
+# ROUTES WHILE HEALTH IS PENDING
+# =============================================================================
+
+
+async def _render_with_health(nginx_service, servers, health_service, write_mock, statuses):
+    """Render the config with the given health statuses; return the written text."""
+    template_content = """
+server {
+    listen 80;
+{{LOCATION_BLOCKS}}
+}
+"""
+    with patch.object(nginx_service.nginx_template_path, "exists", return_value=True):
+        with patch("builtins.open", mock_open(read_data=template_content)):
+            with patch("registry.health.service.health_service", health_service):
+                health_service.server_health_status = statuses
+                with patch.object(nginx_service, "get_additional_server_names", return_value=""):
+                    with patch.object(nginx_service, "reload_nginx", return_value=True):
+                        assert await nginx_service.generate_config_async(servers) is True
+    return write_mock.call_args_list[-1][0][1]
+
+
+def _active_route(content, path):
+    """True when an uncommented nginx location for path is in the config."""
+    return any(line.lstrip().startswith(f"location {path}/") for line in content.splitlines())
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "statuses",
+    [
+        {},
+        {"/test-server": HealthStatus.UNKNOWN},
+        {"/test-server": HealthStatus.CHECKING},
+    ],
+    ids=["never-checked", "unknown", "checking"],
+)
+async def test_server_not_checked_yet_or_being_checked_keeps_its_route(
+    nginx_service, sample_servers, mock_health_service, mock_atomic_write, statuses
+):
+    """A registry start must not drop routes until each server's first check."""
+    content = await _render_with_health(
+        nginx_service, sample_servers, mock_health_service, mock_atomic_write, statuses
+    )
+    assert _active_route(content, "/test-server")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_server_whose_check_failed_still_loses_its_route(
+    nginx_service, sample_servers, mock_health_service, mock_atomic_write
+):
+    """Only a failed check removes the route."""
+    content = await _render_with_health(
+        nginx_service,
+        sample_servers,
+        mock_health_service,
+        mock_atomic_write,
+        {"/test-server": HealthStatus.UNHEALTHY_TIMEOUT, "/test-server-2": HealthStatus.HEALTHY},
+    )
+    assert not _active_route(content, "/test-server")
+    assert _active_route(content, "/test-server-2")

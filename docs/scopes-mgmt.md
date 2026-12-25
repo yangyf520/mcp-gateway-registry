@@ -37,6 +37,8 @@ Skill and agent discovery is gated on a `list_*` UI permission, matching MCP ser
 
 - **Agent modify / toggle (`modify_agent` / `toggle_agent`).** These are now enforced against the agent family's own scopes. A non-admin who previously managed agents via the server scopes (`modify_service` / `toggle_service`) must instead be granted `modify_agent` / `toggle_agent`.
 
+- **Per-agent grants name the agent path (issue #2180).** `modify_agent`, `delete_agent`, `toggle_agent` and, for an agent, `change_lifecycle_status` now match the agent's registry path, written with or without the leading slash (`/team/my-agent` or `team/my-agent`). They used to match the agent's display name, so a grant saved through the group API, which stores `/my-agent`, never matched. A grant that lists an agent by display name no longer matches; replace it with the path. Grants of `"all"` are unaffected. Server grants still match the server name.
+
 The tabs for Servers and custom entity types are hidden when the user lacks the corresponding `list_*` scope. The Skills and Agents tabs stay visible and show an in-page hint explaining that discovery access is admin-managed, so a user whose access changed learns what to ask for rather than seeing the tab disappear.
 
 ## Scope Configuration File Format
@@ -259,6 +261,8 @@ UI permissions control what actions users can perform in the web interface and R
 | `delete_<type>_entity` | Delete records of a custom entity type | Record paths or `"all"` |
 | `view_all` | Read-only admin: see every server, virtual server, agent, skill and custom record, including private and group-restricted ones | `"all"` only; any other value grants nothing |
 
+A per-agent entry is the agent's path, with or without the leading slash; the agent's display name does not match. The group API stores agent entries with a leading slash. A per-server entry is the server's name, matched exactly.
+
 `view_all` widens what a user can see on read paths and nothing else. It never makes a user an admin, grants no write, rating or health check, opens no Settings page, grants no gateway tool access, and leaves backend URLs and credentials redacted. Only an admin can create a group that holds it. See [How do I create a read-only admin?](faq/read-only-viewer-group.md#read-only-admin).
 
 ### How each operation is authorized
@@ -276,6 +280,8 @@ Authorization is uniform across all four asset families (servers, agents, skills
 **Dual gate (mutations).** Modify, delete, and toggle each require the caller to hold the scope for the specific resource (or `"all"`) **AND** be the resource's owner. Both halves are required: a scope grant alone does not let a non-admin mutate a resource someone else owns, and ownership alone does not let them mutate it without the scope. This is identical across servers, agents, skills, and custom entities.
 
 **Ownership** is the `registered_by` field for servers and agents, and the `owner` field for skills and custom entities (set to the creating user at registration).
+
+For servers this applies on every route that edits or toggles one, including the web UI's edit form (`GET` and `POST /api/edit/{path}`) and all toggle routes (`/api/toggle`, `/api/servers/toggle`, `/api/toggle-tool` and `/api/servers/toggle-tool`). A group that grants `modify_service` or `toggle_service` on a named server lets its members edit or toggle that server only if they also registered it. The server list (`GET /api/servers`) returns `can_edit` and `can_toggle` for each server, computed with these same checks, and the web UI shows its Edit and toggle controls only when they are true.
 
 **Discovery (`list_*`) is scope-only and fail-closed.** A caller without the `list_` grant for a family sees zero resources of that family, including public ones. Discovery does not depend on ownership.
 

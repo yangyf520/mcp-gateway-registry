@@ -25,6 +25,7 @@ from ..core.config import settings
 from ..core.endpoint_utils import get_endpoint_url
 from ..repositories.factory import get_security_scan_repository
 from ..schemas.security import SecurityScanConfig, SecurityScanResult
+from ..utils.outbound_trace_context import disable_tracing_for_subprocess
 from .openapi_ownership import admission_headers
 from .scanner_llm_analyzer import (
     MCP_SCANNER_LITELLM_STANDIN,
@@ -47,12 +48,14 @@ _SCANNER_ADMISSION_ENV = "MCP_GATEWAY_SCAN_ADMISSION"  # nosec B105 - env var na
 # Python source run inside the scanner subprocess, after the litellm stand-in. It fixes
 # when mcp-scanner falls back from MCP 2026-07-28 to the initialize handshake.
 #
-# mcp-scanner 4.8.7 sends server/discover first. When that fails it falls back to
-# initialize only for one exact message, "Bad Request: Missing session ID". A server on
-# the mcp 1.x Python SDK (FastMCP 2/3, the gateway's own mcpgw) checks the
-# MCP-Protocol-Version header first and answers -32600 "Bad Request: Unsupported
-# protocol version: 2026-07-28. Supported versions: ...", so the scan failed and,
-# with SECURITY_BLOCK_ON_SCAN_FAILURE on, the registry disabled the server.
+# mcp-scanner sends server/discover first and falls back to initialize only for some
+# errors. 4.8.7 fell back for one exact message, "Bad Request: Missing session ID", so
+# a server on the mcp 1.x Python SDK (FastMCP 2/3, the gateway's own mcpgw), which
+# answers -32600 "Bad Request: Unsupported protocol version: 2026-07-28. Supported
+# versions: ...", failed the scan and, with SECURITY_BLOCK_ON_SCAN_FAILURE on, the
+# registry disabled the server. 4.8.8 falls back for that answer too, but still refuses
+# to fall back on a generic -32602 "Invalid params" over HTTP (it allows that only over
+# stdio), so the patch stays for the remaining non-2026 errors.
 #
 # The 2026-07-28 spec's rule is: only the errors that 2026-07-28 itself defines
 # (-32020 HeaderMismatch, -32021 MissingRequiredClientCapability, -32022
@@ -603,6 +606,8 @@ class SecurityScannerService:
         # it certifi, the trust 4.8.6 had through httpx. An operator's own
         # SSL_CERT_FILE is left alone.
         env.setdefault("SSL_CERT_FILE", certifi.where())
+        # The scanner calls the registered server; it must not send trace context.
+        disable_tracing_for_subprocess(env)
         # Parse the resolved auth headers and hand the credential over out-of-band.
         if headers:
             bearer_token = _extract_bearer_token_from_headers(headers)

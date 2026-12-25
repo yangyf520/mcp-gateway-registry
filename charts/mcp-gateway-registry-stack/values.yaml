@@ -8,7 +8,7 @@ global:
   image:
     # Container registry (host + optional namespace), e.g. "public.ecr.aws/p3v1o3c6"
     registry: public.ecr.aws/p3v1o3c6
-    tag: 1.39.0
+    tag: 1.41.0
     pullPolicy: IfNotPresent
   # When installing chart from repository, add --set global.chartVersion=$(git rev-parse HEAD) to add the git hash to a configmap for debugging
   chartVersion:
@@ -37,6 +37,17 @@ global:
   # subchart's app.gatewayProxyAllowPrivateTargets turns it on; the stack refuses
   # to render if a subchart sets true while this is false.
   gatewayProxyAllowPrivateTargets: false
+  # Per-server RFC 9728 PRM for every enabled server on every auth provider
+  # (PER_SERVER_PRM_ALL_PROVIDERS). Default false keeps the historical gating
+  # (obo_exchange servers on any provider, every server on Entra). Turn it on
+  # when a spec-strict MCP client cannot find a per-server document on a
+  # non-Entra provider. It changes the 401 challenge of every server, and clients
+  # then send resource=<server URL> to the IdP. This value turns it on for both
+  # the registry and the auth server, which then also accepts a token whose
+  # audience is that server's URL. An IdP that rejects a `resource` value it does
+  # not know fails the sign-in, so test with yours first. Read
+  # docs/oauth-discovery-endpoints.md first.
+  perServerPrmAllProviders: false
   # Optional service mesh (see the block comment further down near `openbao:`).
   # Under global so the one setting reaches the subcharts and the stack's own
   # mesh templates with no second copy. Only "istio" is implemented today.
@@ -248,7 +259,7 @@ global:
   # (auto-registered at registry startup). auth-server and Keycloak are
   # also fronted by the registry pod's in-cluster nginx reverse proxy.
   ingress:
-    inboundCidrs: # optional comma separated list of allowed inbound CIDR ranges
+    inboundCidrs: 203.0.113.10/32 # optional comma separated list of allowed inbound CIDR ranges. Update to your IP range
     # Require TLS 1.3 on the ALB HTTPS listener. Set to "" to use the
     # AWS Load Balancer Controller's default policy.
     sslPolicy: ELBSecurityPolicy-TLS13-1-3-2021-06
@@ -573,6 +584,12 @@ registry:
     batchMaxRequestBytes: "4194304"
     # Caller-supplied asset id (issue #1276). Fail-closed: OFF by default.
     allowCallerSuppliedAssetId: false
+    # SKILL.md frontmatter validation on skill register and update. OFF by default.
+    skillFrontmatterValidationEnabled: false
+    # Skill updates may accept new content at an unchanged URL (accept_new_content, issue #2200). ON by default.
+    skillUpdateRefetchEnabled: true
+    # Search: hyphenated or dotted query terms (ABCASD-S1) rank exact matches first. ON by default.
+    searchExactTermFirstEnabled: true
     # Registration gate / admission control (issue #809)
     registrationGateEnabled: false
     registrationGateUrl: ""
@@ -828,6 +845,11 @@ mcpgw:
     httpPoolMaxKeepalive: "20" # Max idle keep-alive connections retained
     httpPoolKeepaliveExpirySeconds: "30" # Idle keep-alive lifetime (s); below LB idle timeout
     httpPoolConnectRetries: "1" # Transport-level connect retries
+    # Serve the MCP Skills extension (SEP-2640): skills/list, skills/get, and
+    # skill:// resources. Off by default. Run the skills backfill scripts first
+    # and leave it off with REGISTRY_MODE=MCP_SERVERS_ONLY. See
+    # docs/skills-over-mcp.md.
+    skillsExtensionEnabled: false
   nodeSelector: {}
   # Extra env vars / envFrom sources appended to the mcpgw container.
   # See charts/mcpgw/values.yaml for validation rules, reserved names,
@@ -872,6 +894,7 @@ auth-server:
     # Tool-level access control (issue #1026)
     mcpToolsListFilterEnabled: true # Filter MCP tools/list JSON-RPC responses against per-user tool allowlist
     mcpProxyMaxBodyBytes: "2097152" # Max upstream tools/list body the proxy hop buffers; oversize returns HTTP 413
+    propagateTraceContextToBackends: false # Send the gateway's trace context on requests the auth server proxies to a backend (off by default)
     toolFilterAuditLogLevel: "INFO" # Audit log level for tool-prune events (DEBUG, INFO, WARNING)
     internalTokenTtlSeconds: "30" # Token lifetime (seconds); the replay-window cap (min 5)
     internalTokenLeewaySeconds: "5" # Clock-skew leeway (seconds) on token exp/iat

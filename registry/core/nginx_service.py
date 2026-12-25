@@ -900,10 +900,15 @@ def _virtual_backend_is_routable(
 ) -> bool:
     """Return True when a virtual server may route to this backend.
 
-    Applies the same gate as the direct route: the server must be enabled and
-    healthy. A security scan that fails disables the server, so this also drops
-    quarantined backends. Without it, a virtual server would keep routing to a
-    backend whose direct route has been removed.
+    The server must be enabled and healthy. A security scan that fails disables
+    the server, so this also drops quarantined backends. Without it, a virtual
+    server would keep routing to a backend whose direct route has been removed.
+
+    The health half is stricter than the direct route on purpose. A direct route
+    also stays up for a server that has not been checked yet or is being checked
+    (_routable_health_status, issue #2197); a virtual server leaves such a
+    backend out until its check passes. Do not loosen this to match without a
+    reason: a virtual server fans out to many backends from one route.
 
     Args:
         active: The backend's active server document.
@@ -977,6 +982,27 @@ def _virtual_backend_lacks_credential(
     if (server_info.get("auth_scheme") or "none") != "none":
         return True
     return _server_health_status(health_key) == HealthStatus.HEALTHY_AUTH_EXPIRED
+
+
+# A server that has not been checked yet (unknown) or is being checked keeps its
+# route. Without this, a registry start answers 405 or 502 for each server until
+# its first health check lands, one server after the other; and a render that
+# happens while a server is being checked drops that server's route until the
+# check ends. A server whose check failed still loses its route. Virtual-server
+# backends keep the stricter gate (_virtual_backend_is_routable).
+_HEALTH_PENDING_STATUSES: frozenset[str] = frozenset({HealthStatus.UNKNOWN, HealthStatus.CHECKING})
+
+
+def _routable_health_status(status: str) -> bool:
+    """Return True when a server with this health status gets its nginx route.
+
+    Args:
+        status: The cached health status of the server.
+
+    Returns:
+        True for a healthy status, and for a server not checked yet or being checked.
+    """
+    return HealthStatus.is_healthy(status) or status in _HEALTH_PENDING_STATUSES
 
 
 def _server_health_status(
@@ -1667,8 +1693,9 @@ class NginxConfigService:
                             path, HealthStatus.UNKNOWN
                         )
 
-                        # Include servers that are healthy or just have expired auth (server is up)
-                        if HealthStatus.is_healthy(health_status):
+                        # Include servers that are healthy or just have expired auth (server is
+                        # up), and servers not checked yet or being checked
+                        if _routable_health_status(health_status):
                             # Keep one malformed record from aborting the whole
                             # render. _version_selection_directives raises when a
                             # server has no routable endpoint, and the enclosing
@@ -3533,7 +3560,8 @@ class NginxConfigService:
         # client discovers the per-server resource that matches its connection URL
         # and the Entra App ID URI, not the bare-origin gateway PRM Entra rejects).
         # Override the default global $mcp_resource_metadata in this location only.
-        # Keycloak/Cognito 3LO keeps the global PRM (unchanged working behavior).
+        # Keycloak/Cognito 3LO keeps the global PRM (unchanged working behavior)
+        # unless PER_SERVER_PRM_ALL_PROVIDERS is on, which covers every server.
         # RFC 9728 clients follow the resource_metadata from the 401 header in
         # preference to guessing.
         from registry.api.wellknown_routes import server_needs_per_server_prm

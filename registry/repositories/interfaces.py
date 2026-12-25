@@ -980,6 +980,27 @@ class ScopeRepositoryBase(ABC):
         """
         pass
 
+    async def list_server_access(self) -> dict[str, list[dict[str, Any]]]:
+        """Return every group's stored server_access list, keyed by group name.
+
+        Used by one-time migrations that edit method grants. Not abstract so
+        test doubles need not implement it.
+        """
+        raise NotImplementedError
+
+    async def replace_server_access(
+        self,
+        group_name: str,
+        expected: list[dict[str, Any]],
+        new: list[dict[str, Any]],
+    ) -> bool:
+        """Replace a group's server_access only if it still equals ``expected``.
+
+        A compare-and-set, so a concurrent edit through the UI is never
+        overwritten. Returns False when the group changed or does not exist.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     async def merge_ui_permissions(
         self,
@@ -1833,6 +1854,23 @@ class SkillRepositoryBase(ABC):
         updates: dict[str, Any],
     ) -> SkillCard | None:
         """Update a skill."""
+        pass
+
+    @abstractmethod
+    async def update_if_baseline(
+        self,
+        path: str,
+        composite_hash: str,
+        updates: dict[str, Any],
+    ) -> bool:
+        """Apply updates only if the stored content baseline still has this composite hash.
+
+        Background work (a security scan, a drift record) uses this so its result
+        lands on the baseline it checked and never on a newer one.
+
+        Returns:
+            True when a document was updated.
+        """
         pass
 
     @abstractmethod

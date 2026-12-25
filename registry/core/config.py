@@ -353,6 +353,31 @@ class Settings(BaseSettings):
         ),
     )
 
+    # SKILL.md frontmatter validation on skill register and update
+    skill_frontmatter_validation_enabled: bool = Field(
+        default=False,
+        description=(
+            "Reject a skill registration, or an update that changes the SKILL.md URL, "
+            "with 400 when the SKILL.md frontmatter name differs from its folder or "
+            "from the registry name, the description is empty, or the MCP Skills "
+            "extension could not list the frontmatter. OFF by default: the skill "
+            "registers and the extension skips it, with the reason in its MCP status. "
+            "The frontmatter version fill applies either way."
+        ),
+    )
+
+    # Accept new skill content at an unchanged URL (#2200)
+    skill_update_refetch_enabled: bool = Field(
+        default=True,
+        description=(
+            "Allow a skill update with accept_new_content: true to fetch SKILL.md and "
+            "its companion files again at an unchanged URL, record them as the new "
+            "integrity baseline and clear content drift. This is how an owner accepts "
+            "a change pushed to a branch URL. The content is withheld until a security "
+            "scan of those exact bytes passes. When false, such a request returns 400."
+        ),
+    )
+
     # Caller-supplied asset id (Issue #1276)
     allow_caller_supplied_asset_id: bool = Field(
         default=False,
@@ -453,6 +478,17 @@ class Settings(BaseSettings):
     # or 'legacy' (previous additive formula). RRF avoids score saturation and
     # handles missing embeddings gracefully.
     search_fusion_method: str = "rrf"
+
+    # Exact matches for hyphenated and dotted query terms rank first (issue #2184).
+    search_exact_term_first_enabled: bool = Field(
+        default=True,
+        description=(
+            "List results whose name, path, tags or metadata contain a hyphenated or "
+            "dotted query term (for example ABCASD-S1) as a whole word before other "
+            "results. Set false to restore the previous ranking exactly, without an "
+            "image rollback."
+        ),
+    )
 
     # Debug aid: log the raw user search query. Off by default because a query is
     # free text a user typed and can contain PII. Turning it on logs the query at
@@ -770,6 +806,22 @@ class Settings(BaseSettings):
             "scope-validating IdP rejects the authorization request with "
             "`invalid_scope`, and advertising them would name privileged scopes "
             "to a client that may request them via DCR."
+        ),
+    )
+    per_server_prm_all_providers: bool = Field(
+        default=False,
+        description=(
+            "Serve the per-server RFC 9728 PRM "
+            "(`/.well-known/oauth-protected-resource/<server>/mcp`) for EVERY "
+            "enabled server, on every auth provider and egress mode, and point "
+            "that server's 401 `resource_metadata` at it. Clients then send "
+            "`resource=<server URL>` to the IdP. Default False keeps the "
+            "historical gating (obo_exchange on any provider; everything else "
+            "only on Entra). The registry and the auth server both read this "
+            "setting: the auth server then also accepts a token whose audience "
+            "is that server's URL (path-bound), so sign-in works whether the IdP "
+            "honors `resource` or ignores it. Set it on both services. An IdP "
+            "that rejects a `resource` value it does not know fails the sign-in."
         ),
     )
 
@@ -1616,6 +1668,20 @@ class Settings(BaseSettings):
             "/mcp-proxy/ nginx blocks derive their proxy_read_timeout from this "
             "value (plus a 30s buffer), so raising it lifts the whole proxy "
             "chain; no separate nginx change is needed."
+        ),
+    )
+    propagate_trace_context_to_backends: bool = Field(
+        default=False,
+        description=(
+            "Send the gateway's W3C trace context on requests the auth server proxies "
+            "to a backend: MCP servers on /mcp-proxy, and skills, agents and custom "
+            "entities on the generic proxy. A backend that exports spans then appears "
+            "under the gateway's trace. Off by default: a trace id tells a third-party "
+            "backend that the call exists in your tracing system. On the MCP hop the "
+            "client's traceparent and tracestate are replaced; baggage is not changed. "
+            "The generic proxy sends the gateway's traceparent only. "
+            "Calls the registry makes by itself (health checks, tool discovery, agent "
+            "card and skill fetches) never send trace context, whatever this is set to."
         ),
     )
     tool_filter_audit_log_level: str = Field(

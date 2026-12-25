@@ -519,6 +519,10 @@ module "ecs_service_auth" {
           value = tostring(var.mcp_proxy_timeout)
         },
         {
+          name  = "PROPAGATE_TRACE_CONTEXT_TO_BACKENDS"
+          value = tostring(var.propagate_trace_context_to_backends)
+        },
+        {
           name  = "TOOL_FILTER_AUDIT_LOG_LEVEL"
           value = var.tool_filter_audit_log_level
         },
@@ -714,6 +718,16 @@ module "ecs_service_auth" {
           value = local.openapi_mcp_internal_url
         }
         ],
+        # Per-server PRM for every provider: the auth-server accepts the
+        # path-bound per-server audience the registry then advertises. Same
+        # value as the registry task. Only emitted when true, so a default
+        # deployment keeps its task definition unchanged.
+        var.per_server_prm_all_providers ? [
+          {
+            name  = "PER_SERVER_PRM_ALL_PROVIDERS"
+            value = "true"
+          }
+        ] : [],
         # Extra environment variables from user (Issue #1000)
         var.auth_server_extra_env
       )
@@ -1913,6 +1927,20 @@ module "ecs_service_registry" {
           name  = "ALLOW_CALLER_SUPPLIED_ASSET_ID"
           value = tostring(var.allow_caller_supplied_asset_id)
         },
+        # SKILL.md frontmatter validation on skill register and update
+        {
+          name  = "SKILL_FRONTMATTER_VALIDATION_ENABLED"
+          value = tostring(var.skill_frontmatter_validation_enabled)
+        },
+        {
+          name  = "SKILL_UPDATE_REFETCH_ENABLED"
+          value = tostring(var.skill_update_refetch_enabled)
+        },
+        # Search: exact matches for hyphenated and dotted query terms first (issue #2184)
+        {
+          name  = "SEARCH_EXACT_TERM_FIRST_ENABLED"
+          value = tostring(var.search_exact_term_first_enabled)
+        },
         # Registration gate / admission control (issue #809)
         {
           name  = "REGISTRATION_GATE_ENABLED"
@@ -2184,6 +2212,16 @@ module "ecs_service_registry" {
           {
             name  = "UI_BRANDING_ARCHIVE_B64"
             value = var.ui_branding_archive_b64
+          }
+        ] : [],
+        # Serve a per-server RFC 9728 PRM for every enabled server on every auth
+        # provider (default off). The auth task gets the same value. Only
+        # emitted when true, so a default deployment keeps its task definition
+        # unchanged.
+        var.per_server_prm_all_providers ? [
+          {
+            name  = "PER_SERVER_PRM_ALL_PROVIDERS"
+            value = "true"
           }
         ] : [],
         # Issue #1819: extra embeddings request headers. Empty list when the
@@ -2782,6 +2820,12 @@ module "ecs_service_mcpgw" {
           # the registry reads, so both containers agree. Issue #1752.
           name  = "SEARCH_LOG_QUERY_TEXT"
           value = tostring(var.search_log_query_text)
+        },
+        {
+          # Serve the MCP Skills extension (skills/list, skills/get, skill://).
+          # Off by default. See docs/skills-over-mcp.md. Issue #1989.
+          name  = "MCPGW_SKILLS_EXTENSION_ENABLED"
+          value = tostring(var.mcpgw_skills_extension_enabled)
         },
         # Egress httpx client connection pooling (mcpgw registry API + Keycloak
         # M2M hops). Keep the keepalive expiry below the shortest upstream/LB idle timeout.

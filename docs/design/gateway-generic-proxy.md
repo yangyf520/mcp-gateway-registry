@@ -175,7 +175,7 @@ sequenceDiagram
     end
     N->>P: proxy_pass /proxy/skill/skills/proxy-demo/tools/<br/>X-Internal-Token-Generic, X-Upstream-Url is ignored
     Note over P: verify_generic_proxy_token.<br/>decode against GENERIC_PROXY_AUDIENCE, bind entity_type + full path.<br/>upstream_url comes from the TOKEN, not the header
-    Note over P: feature latch active, else 503.<br/>build confined outbound URL (sub-path on pinned base).<br/>assert_outbound_host_pinned
+    Note over P: feature latch active, else 503.<br/>build confined outbound URL (sub-path on pinned base).<br/>assert_outbound_host_pinned, assert_outbound_path_confined
     P->>G: guarded_async_client (PROXY_PROFILE, no redirect follow)
     Note over G: resolve + validate + PIN connection IP.<br/>metadata, private, link-local denied.<br/>re-validated on every redirect hop
     G->>B: GET https://backend.internal.example/api/tools
@@ -210,6 +210,13 @@ sequenceDiagram
    The destination is taken from the **token claim** `upstream_url`, not the inbound
    `X-Upstream-Url` header (which is ignored). It builds a confined outbound URL
    (sub-path appended to the pinned base) and asserts the host stayed pinned.
+   Both the token check and the URL builder run the caller's sub-path through
+   `decoded_subpath_reject_reason` (`registry/utils/url_guard.py`). It refuses a
+   `%` left after uvicorn's single decode (the client encoded the path twice, so
+   `%252e%252e` arrives as `%2e%2e`), `.` and `..` segments in any encoding,
+   backslashes, control characters, `?` and `#`. After the build,
+   `_assert_outbound_path_confined` parses the URL as httpx will send it and
+   checks that its path stays under the pinned base path.
 4. **Fetch via `guarded_async_client` (PROXY_PROFILE).** Resolves, validates every
    IP, and pins the connection IP inside the transport for the request and each
    redirect. `follow_redirects=False`: a 30x is returned to the client verbatim so
@@ -218,11 +225,17 @@ sequenceDiagram
 5. **Response shaping.** A response-header allowlist drops `Set-Cookie`/HSTS/CSP/
    framing; the gateway sets its own security headers. Body is read bounded
    (`gateway_generic_client_max_body_size` / `gateway_generic_max_concurrency`).
+   When the hop attached vended upstream headers, every form of their values is
+   replaced with `[REDACTED]` in the body and the forwarded headers
+   (`registry/common/response_redaction.py`, shared with the OpenAPI MCP bridge);
+   a streaming route then reads the body decoded and redacts chunk by chunk.
 
 ### Failure shapes
 
 - Feature latch off (flag disabled or startup egress self-check failed) → `503`.
 - Missing/invalid/wrong-audience token → `401` at the hop.
+- Sub-path refused by `decoded_subpath_reject_reason` → `401` (`Illegal path segment`)
+  at the token check, before any upstream header is vended.
 - Egress blocked at connect time (pinned target resolved to a denied IP) → `502`
   ("Upstream not permitted"), logged by reason only (never the raw target).
 - Upstream timeout → `504`; other upstream error → `502`.

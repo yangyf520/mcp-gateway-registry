@@ -21,7 +21,7 @@ import time
 import urllib.parse
 import uuid
 from collections.abc import Mapping
-from contextlib import asynccontextmanager
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -61,17 +61,31 @@ from mcp_apps_domain import RESOURCES_READ_METHOD as MCP_APPS_RESOURCES_READ_MET
 from mcp_apps_domain import claude_ui_domain as mcp_apps_claude_ui_domain
 from mcp_apps_domain import rewrite_ui_domains as mcp_apps_rewrite_ui_domains
 from mcp_apps_domain import trusted_connector_url as mcp_apps_trusted_connector_url
+from mcp_private_results import (
+    mark_results_private,
+    should_mark_private,
+)
 from metrics_middleware import add_auth_metrics_middleware
 from starlette.background import BackgroundTask
 
 try:
     from auth_path_stats import flush_loop as auth_path_flush_loop
     from auth_path_stats import flush_once as auth_path_flush_once
+    from observability.mcp_tracing import (
+        THREAD_CLASSIFY_BYTES,
+        AuthorizationOutcome,
+        ForwardOutcome,
+        McpSpanContext,
+        authorization_outcome_for_status,
+        current_trace_claim,
+        parse_trace_claim,
+    )
     from observability.meters import (
         audit_integrity_degraded_total,
         record_generic_proxy_request,
         record_generic_proxy_slot_rejected,
         record_generic_proxy_stream_outcome,
+        record_mcp_upstream_duration,
         redirect_rejected_total,
         token_mint_total,
         zero_init_metrics,
@@ -79,11 +93,21 @@ try:
 except ImportError:
     from auth_server.auth_path_stats import flush_loop as auth_path_flush_loop
     from auth_server.auth_path_stats import flush_once as auth_path_flush_once
+    from auth_server.observability.mcp_tracing import (
+        THREAD_CLASSIFY_BYTES,
+        AuthorizationOutcome,
+        ForwardOutcome,
+        McpSpanContext,
+        authorization_outcome_for_status,
+        current_trace_claim,
+        parse_trace_claim,
+    )
     from auth_server.observability.meters import (
         audit_integrity_degraded_total,
         record_generic_proxy_request,
         record_generic_proxy_slot_rejected,
         record_generic_proxy_stream_outcome,
+        record_mcp_upstream_duration,
         redirect_rejected_total,
         token_mint_total,
         zero_init_metrics,
@@ -143,6 +167,13 @@ from registry.common.request_origin import (
     origin_of_url,
     origin_refusal,
 )
+from registry.common.response_redaction import (
+    REDACTED,
+    StreamRedactor,
+    header_value_secrets,
+    redact,
+    secret_forms,
+)
 from registry.common.scopes_loader import reload_scopes_config
 from registry.common.secret_key import validate_secret_key, validate_signing_secret
 from registry.common.session_cookie import (
@@ -168,11 +199,14 @@ from registry.egress_auth.session_vault_user import session_vault_user_id
 from registry.exceptions import UrlValidationError
 from registry.repositories.factory import get_scope_repository, get_server_repository
 from registry.utils.logging_setup import setup_logging as _setup_logging
+from registry.utils.outbound_trace_context import outbound_trace_context_allowed
 from registry.utils.request_utils import get_client_ip
 from registry.utils.url_guard import (
     PROXY_PROFILE,
+    decoded_subpath_reject_reason,
     guarded_async_client,
     is_builtin_airegistry_tools_outbound_url,
+    path_escapes_base,
 )
 
 # Let setup_logging resolve the file path from settings.log_dir /
@@ -846,6 +880,13 @@ def _registered_proxy_url_matches(
     way first (decoded once, slashes merged, dot-segments resolved; the trailing
     slash kept, as in ``$uri``). Otherwise ``//jira/mcp``, which nginx routes to
     ``/jira/``, would be refused here.
+
+    Like nginx, this decodes only once, so a double-encoded dot segment
+    (``/jira/%252e%252e/other/mcp``) still matches ``/jira/``. That is an
+    authorization match only. The hop that sends the request enforces the
+    path: ``/mcp-proxy`` requires the exact registered path plus one transport
+    segment, and the generic hop refuses the sub-path with
+    ``decoded_subpath_reject_reason``.
     """
     if not registered_path.startswith("/") or not registered_path.strip("/"):
         return False
@@ -1061,6 +1102,8 @@ def _attach_mcp_proxy_token(
                 if route_mode == "direct"
                 else ""
             ),
+            # The /validate span's identity, so /mcp-proxy can link its span to it.
+            trace_context=current_trace_claim(),
         )
     except ValueError as exc:
         logger.error(f"/validate: could not mint mcp-proxy token: {exc}")
@@ -1429,6 +1472,56 @@ def _read_mcp_proxy_max_body_bytes() -> int:
         logger.warning(f"Invalid MCP_PROXY_MAX_BODY_BYTES={raw!r}; using default {default_bytes}")
         return default_bytes
     return max(candidate, minimum_bytes)
+
+
+def _read_propagate_trace_context() -> bool:
+    """Whether a proxy hop sends the gateway's trace context to the backend.
+
+    Applies to both hops that forward a user's request: /mcp-proxy and the
+    generic proxy. Off by default: a trace id tells a third-party backend that the
+    call exists in the operator's tracing system. Turn it on for backends that
+    export spans into the same tracing backend. Calls the registry makes by itself
+    never send trace context (see ``registry.utils.outbound_trace_context``).
+    """
+    return bool(getattr(settings, "propagate_trace_context_to_backends", False))
+
+
+def _generic_backend_trace_context() -> AbstractContextManager[None]:
+    """The trace-context decision for the generic proxy's upstream call.
+
+    The guarded transport sends no trace context by default. When the operator set
+    ``PROPAGATE_TRACE_CONTEXT_TO_BACKENDS``, this marks the call allowed, so the httpx
+    instrumentation adds the gateway's ``traceparent``. The caller's own trace
+    headers never cross the generic hop (they are not in the forwarded allowlist).
+    """
+    if _read_propagate_trace_context():
+        return outbound_trace_context_allowed()
+    return nullcontext()
+
+
+def _with_gateway_traceparent(
+    headers: dict[str, str],
+    traceparent: str | None,
+) -> dict[str, str]:
+    """Replace the client's trace context with the gateway's own on the upstream request.
+
+    The upstream's spans then hang under the gateway's call span, not under the
+    client's. The client's ``tracestate`` described the client's trace, so it is
+    dropped with its ``traceparent``. ``baggage`` is left as the client sent it.
+    Nothing changes when the request is not being traced (``traceparent`` is None).
+
+    Args:
+        headers: The headers about to be sent upstream.
+        traceparent: The gateway call span's ``traceparent`` value, or None.
+
+    Returns:
+        A new header dict.
+    """
+    if traceparent is None:
+        return headers
+    kept = {k: v for k, v in headers.items() if k.lower() not in ("traceparent", "tracestate")}
+    kept["traceparent"] = traceparent
+    return kept
 
 
 def _read_mcp_proxy_timeout() -> float:
@@ -3216,7 +3309,9 @@ async def _filter_sse_tools_list_body(
         parsed["result"] = result
         filtered_any = True
         indent = line[: len(line) - len(stripped)]
-        out.append(f"{indent}data: {json.dumps(parsed)}")
+        # Keep a CRLF upstream's "\r", which split("\n") leaves on the line.
+        ending = "\r" if line.endswith("\r") else ""
+        out.append(f"{indent}data: {json.dumps(parsed)}{ending}")
 
     if not filtered_any:
         # No tools array anywhere: an error result or a notification frame. There
@@ -4221,6 +4316,11 @@ def _server_advertises_per_server_prm() -> bool:
     - OR egress auth is enabled -- covering ``obo_exchange`` (any provider) and
       the ``oauth_user`` 3LO ingress leg, whose ingress tokens are audienced to
       the per-server resource.
+    - OR ``PER_SERVER_PRM_ALL_PROVIDERS`` is on -- the registry then advertises a
+      per-server PRM for every enabled server on every provider, so a client may
+      obtain a token audienced to the per-server resource on any IdP that honors
+      the RFC 8707 ``resource`` parameter. The registry and the auth server read
+      the same setting, so set it on both.
 
     When true, the per-server resource URL is a legitimate ingress ``aud`` for
     THIS request's path and must be accepted at ``/validate``; otherwise the
@@ -4235,6 +4335,8 @@ def _server_advertises_per_server_prm() -> bool:
 
     provider = os.environ.get("AUTH_PROVIDER", "") or getattr(settings, "auth_provider", "") or ""
     if entra_forces_per_server_prm(provider):
+        return True
+    if getattr(settings, "per_server_prm_all_providers", False):
         return True
     return bool(getattr(settings, "egress_auth_enabled", False))
 
@@ -4333,8 +4435,45 @@ async def health_check():
     return {"status": "healthy", "service": "simplified-auth-server"}
 
 
+def _mcp_trace_of(
+    request: Request,
+) -> McpSpanContext:
+    """The request's span recorder, or a throwaway one when no wrapper made it."""
+    recorder = getattr(request.state, "mcp_trace", None)
+    return recorder if isinstance(recorder, McpSpanContext) else McpSpanContext()
+
+
 @app.get("/validate")
 async def validate_request(request: Request):
+    """Authorize a request for nginx, and record the outcome on the request's span.
+
+    The work is in ``_validate_request``. This wrapper only adds the MCP span
+    attributes (see ``auth_server.observability.mcp_tracing``) and never changes
+    the response or the exception.
+    """
+    mcp_trace = McpSpanContext()
+    request.state.mcp_trace = mcp_trace
+    try:
+        response = await _validate_request(request)
+    except HTTPException as exc:
+        mcp_trace.authorization = authorization_outcome_for_status(exc.status_code)
+        mcp_trace.finish(exc.status_code)
+        raise
+    except BaseException as exc:
+        # Includes a cancelled request (client disconnect): the span still gets finished.
+        mcp_trace.finish(500 if isinstance(exc, Exception) else None)
+        raise
+    # Some refusals are returned, not raised (a 401 JSONResponse), so the outcome comes
+    # from the status the caller will see, not from the fact that the function returned.
+    status = getattr(response, "status_code", 200)
+    mcp_trace.authorization = (
+        AuthorizationOutcome.ALLOWED if status < 300 else authorization_outcome_for_status(status)
+    )
+    mcp_trace.finish(status)
+    return response
+
+
+async def _validate_request(request: Request):
     """
     Validate a request by extracting configuration from headers and validating the bearer token.
 
@@ -4366,6 +4505,9 @@ async def validate_request(request: Request):
         request.headers.get("X-Correlation-ID") or request.headers.get("X-Request-ID")
     )
     mcp_session_id = request.headers.get("Mcp-Session-Id")
+    # The audit request id is signed into the hop token as ``rid``, so putting it on
+    # this span too is what lets a trace backend join the /validate and /mcp-proxy traces.
+    _mcp_trace_of(request).describe(request_id=request_id)
 
     try:
         # Extract headers
@@ -5336,6 +5478,14 @@ async def validate_request(request: Request):
                     logger.debug(
                         "Extracted actual tool name for tools/call: '%s'", actual_tool_name
                     )
+
+            # Recorded before the scope checks so a denied request still shows what it asked for.
+            _mcp_trace_of(request).describe(
+                request_payload,
+                server=server_name,
+                route=registration["route_mode"],
+                protocol_version=request.headers.get("MCP-Protocol-Version"),
+            )
 
             # Check if user has any scopes - if not, deny access (fail closed)
             if not user_scopes:
@@ -8448,6 +8598,74 @@ def _has_jsonrpc_response(
     return False
 
 
+def _supported_httpx_content_encodings() -> frozenset[str]:
+    """Return the Content-Encoding tokens httpx can decode in this runtime."""
+    try:
+        from httpx._decoders import SUPPORTED_DECODERS
+
+        return frozenset(name.lower() for name in SUPPORTED_DECODERS)
+    except Exception:  # noqa: BLE001 - safe fallback if httpx internals change
+        return frozenset({"identity", "gzip", "deflate"})
+
+
+def _unsupported_content_encodings(
+    content_encoding: str | None,
+) -> list[str]:
+    """Return upstream Content-Encoding tokens that httpx cannot decode.
+
+    RFC 9110 section 8.4 allows comma-separated, case-insensitive content-coding
+    lists (e.g. ``gzip, br``). ``identity`` needs no decoding. Any remaining
+    token outside httpx's active decoder registry passes through ``aiter_bytes()``
+    still compressed while the proxy strips ``Content-Encoding`` downstream
+    (issue #2190).
+    """
+    if not content_encoding:
+        return []
+    supported = _supported_httpx_content_encodings()
+    unsupported: list[str] = []
+    for raw_token in content_encoding.split(","):
+        token = raw_token.strip().lower()
+        if not token or token == "identity":
+            continue
+        if token not in supported:
+            unsupported.append(token)
+    return unsupported
+
+
+def _generic_undecodable_reply(
+    upstream_headers: Mapping[str, str],
+    echo_forms: tuple[bytes, ...],
+    outbound_url: str,
+) -> str | None:
+    """Name the content codings that would hide an echoed credential from redaction.
+
+    When the generic hop attached a stored credential (``echo_forms`` is not
+    empty), it reads the reply decoded so the redactor can find an echoed copy.
+    A coding httpx cannot decode leaves the body compressed: the redactor would
+    scan compressed bytes and miss the credential, and the hop drops
+    Content-Encoding, so the client could still decompress it. Such a reply must
+    be refused before its body is read. A hop with no stored credential forwards
+    the body as it came and needs no check.
+
+    Returns:
+        The unsupported codings joined by commas, or None when the reply is safe.
+    """
+    if not echo_forms:
+        return None
+    unsupported = _unsupported_content_encodings(
+        _get_header_ci(upstream_headers, "content-encoding")
+    )
+    if not unsupported:
+        return None
+    logger.error(
+        "generic_proxy: upstream %s returned unsupported Content-Encoding (%s) on a "
+        "hop with a stored credential; refusing the reply so redaction cannot be bypassed",
+        redact_url(outbound_url),
+        ",".join(unsupported),
+    )
+    return ",".join(unsupported)
+
+
 async def _read_bounded(
     response: httpx.Response,
     max_bytes: int,
@@ -8477,9 +8695,7 @@ async def _read_bounded(
             if size > max_bytes:
                 raise HTTPException(
                     status_code=413,
-                    detail=(
-                        f"Upstream tools/list response exceeded {max_bytes} bytes; refusing to buffer."
-                    ),
+                    detail=(f"Upstream response exceeded {max_bytes} bytes; refusing to buffer."),
                 )
             chunks.append(chunk)
     except httpx.RemoteProtocolError as exc:
@@ -8639,6 +8855,13 @@ def _forward_headers(
             continue
         if lower == "cookie":
             # Ingress-only credential; never forwarded to any upstream.
+            continue
+        if lower == "accept-encoding":
+            # Buffering MCP proxy decodes via httpx aiter_bytes() and strips
+            # Content-Encoding from the downstream response. Forwarding caller
+            # Accept-Encoding (e.g. "br") lets an upstream return an encoding
+            # httpx cannot decode in this image (issue #2190). Omitting it lets
+            # httpx advertise only the encodings it has decoders for.
             continue
         if lower in ("authorization", "x-authorization") and not relay_authorization:
             # Ingress tokens; forwarded ONLY for the built-in internal
@@ -9773,10 +9996,18 @@ def _egress_consent_response(
 
     With elicitation enabled, a 2026-07-28 request whose client declared URL
     elicitation gets the 2026-07-28 form instead of ``-32042``: an
-    ``input_required`` result the client answers by retrying the request. Every
-    other request is answered as before. ``consent_answer`` is the user's answer
-    from such a retry; "decline" or "cancel" ends the round trip with the
-    baseline result.
+    ``input_required`` result the client answers by retrying the request. A
+    2026-07-28 request whose client did not declare URL elicitation gets the
+    baseline result: that version has no ``-32042``, and a server must not use
+    an elicitation mode the client did not declare. ``consent_answer`` is the
+    user's answer from such a retry; "decline" or "cancel" ends the round trip
+    with the baseline result.
+
+    A 2025-11-25 client declares its capabilities only on ``initialize``, which
+    the gateway answers itself before consent and does not remember, so it
+    cannot tell whether the client handles ``-32042``. The error's ``message``
+    therefore carries the connect URL too, for clients that show only the
+    message.
     """
     connect_url = vend.get("connect_url") or ""
     provider = vend.get("provider") or "the provider"
@@ -9814,8 +10045,13 @@ def _egress_consent_response(
         and _client_accepts_url_input_request(incoming_payload)
     )
     declined = modern_prompt and consent_answer in _CONSENT_DECLINE_ACTIONS
+    # A 2026-07-28 request names its client's capabilities. Without URL
+    # elicitation it gets the baseline, not -32042, which that version dropped.
+    modern_without_url = is_modern_request(
+        incoming_payload
+    ) and not _client_accepts_url_input_request(incoming_payload)
     if (
-        (not settings.egress_consent_use_elicitation or declined)
+        (not settings.egress_consent_use_elicitation or declined or modern_without_url)
         and incoming_method in _ELICITATION_PERMITTED_METHODS
         and connect_url
     ):
@@ -9874,7 +10110,9 @@ def _egress_consent_response(
                 "id": req_id,
                 "error": {
                     "code": -32042,
-                    "message": message,
+                    # The URL is in the message as well as in data, for
+                    # clients that do not handle -32042 and show only this.
+                    "message": f"{message} Open this URL in your browser to connect: {url_with_id}",
                     "data": {
                         "elicitations": [
                             {
@@ -10103,6 +10341,58 @@ async def mcp_proxy(
     server_name: str,
     request: Request,
 ):
+    """Forward an MCP JSON-RPC POST to the upstream (see ``_mcp_proxy_hop``).
+
+    This wrapper adds the MCP attributes and the authorization and forwarding
+    outcomes to the request's span (see ``auth_server.observability.mcp_tracing``)
+    and never changes the response or the exception.
+    """
+    mcp_trace = McpSpanContext()
+    try:
+        response = await _mcp_proxy_hop(server_name, request, mcp_trace)
+    except HTTPException as exc:
+        if mcp_trace.authorization is None:
+            mcp_trace.authorization = authorization_outcome_for_status(exc.status_code)
+        if mcp_trace.forward is None:
+            # Once the upstream call has started it may have run, so a failure after
+            # that point (an oversized reply, a bad stream) is never "not forwarded".
+            mcp_trace.forward = (
+                ForwardOutcome.TRANSPORT_ERROR
+                if mcp_trace.forwarded
+                else ForwardOutcome.NOT_FORWARDED
+            )
+        mcp_trace.finish(exc.status_code)
+        _record_mcp_upstream_duration(mcp_trace)
+        raise
+    except BaseException as exc:
+        # Includes a cancelled request (client disconnect): the span still gets finished.
+        mcp_trace.finish(500 if isinstance(exc, Exception) else None)
+        if isinstance(exc, Exception):
+            # A cancelled request has no upstream outcome to count.
+            _record_mcp_upstream_duration(mcp_trace)
+        raise
+    if not mcp_trace.forwarded:
+        mcp_trace.forward = ForwardOutcome.LOCAL
+    elif mcp_trace.recording:
+        # Only a recording span uses the outcome, so skip the body copy and the
+        # parse (and the worker thread for a large reply) when tracing is off.
+        reply = bytes(getattr(response, "body", b"") or b"")
+        is_sse = _is_sse_content_type(response.media_type or "")
+        if len(reply) >= THREAD_CLASSIFY_BYTES:
+            # Parsing a large reply is CPU work; keep it off the event loop.
+            await asyncio.to_thread(mcp_trace.classify, response.status_code, reply, is_sse)
+        else:
+            mcp_trace.classify(response.status_code, reply, is_sse)
+    mcp_trace.finish(response.status_code)
+    _record_mcp_upstream_duration(mcp_trace)
+    return response
+
+
+async def _mcp_proxy_hop(
+    server_name: str,
+    request: Request,
+    mcp_trace: McpSpanContext,
+):
     """Forward an MCP JSON-RPC POST to the upstream and optionally filter
     the tools/list result by the caller's tool allowlist.
 
@@ -10216,12 +10506,22 @@ async def mcp_proxy(
     # A token without the claim (minted before it existed) is not treated as
     # direct: the synthetic connect tool exemption fails closed.
     direct_route = claims.get("virtual_backend") is False
+    mcp_trace.describe(
+        incoming_payload,
+        server=registered_server,
+        route=_mcp_route_label(claims.get("virtual_backend")),
+        request_id=_audit_request_id_from_token(claims),
+        protocol_version=request.headers.get("MCP-Protocol-Version"),
+    )
+    mcp_trace.rename_span(request.method, "/mcp-proxy", registered_server)
+    mcp_trace.link_to(parse_trace_claim(claims.get("trace")))
     await _authorize_forwarded_mcp_body(
         registered_server,
         request_body,
         user_scopes,
         direct_route=direct_route,
     )
+    mcp_trace.authorization = AuthorizationOutcome.ALLOWED
 
     # A streaming-only method cannot go through the buffered path below. Answer
     # it here, after authorization and before the egress vend and the upstream
@@ -10608,6 +10908,9 @@ async def mcp_proxy(
         shared_guarded_async_client,
     )
 
+    mcp_trace.upstream_started(upstream_url)
+    if _read_propagate_trace_context():
+        forward_headers = _with_gateway_traceparent(forward_headers, mcp_trace.traceparent())
     try:
         # Inside the try: a registration that claims the built-in identity with an
         # outbound URL that is not one of its exact URLs raises UrlValidationError,
@@ -10640,10 +10943,30 @@ async def mcp_proxy(
                 timeout=proxy_timeout,
             ) as upstream_response,
         ):
+            mcp_trace.upstream_responded(upstream_response.status_code)
             # The content type decides whether a truncated stream is still
             # usable, so read it before the body. httpx exposes headers while
             # the body is still streaming.
             content_type = upstream_response.headers.get("content-type", "application/json")
+            # Fail closed if an upstream ignores Accept-Encoding and replies with
+            # a content-coding httpx cannot decode (e.g. br without brotli):
+            # downstream Content-Encoding is stripped on this hop, so passing raw
+            # compressed bytes through would corrupt responses or break tools/list
+            # filtering (issue #2190).
+            upstream_content_encoding = upstream_response.headers.get("content-encoding")
+            unsupported_encodings = _unsupported_content_encodings(upstream_content_encoding)
+            if unsupported_encodings:
+                logger.error(
+                    "mcp_proxy: upstream %s returned unsupported Content-Encoding %r "
+                    "(unsupported=%s); failing closed",
+                    redact_url(upstream_url),
+                    upstream_content_encoding,
+                    ",".join(unsupported_encodings),
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail="Upstream MCP server returned an unsupported content encoding",
+                )
             # Buffer with the same cap whether or not we filter, so a
             # pathological upstream cannot DoS the proxy. An SSE stream gets
             # the partial-on-truncation read: closing the connection is one
@@ -10665,6 +10988,7 @@ async def mcp_proxy(
                         len(exc.partial),
                         len(complete_bytes),
                     )
+                    mcp_trace.forward = ForwardOutcome.TRANSPORT_ERROR
                     raise HTTPException(
                         status_code=502,
                         detail="Upstream MCP server error",
@@ -10693,12 +11017,14 @@ async def mcp_proxy(
             redact_url(upstream_url),
             exc,
         )
+        mcp_trace.forward = ForwardOutcome.BLOCKED
         raise HTTPException(
             status_code=502,
             detail="Upstream MCP server blocked by egress policy",
         ) from exc
     except httpx.TimeoutException as exc:
         logger.error(f"mcp_proxy: upstream timeout for {redact_url(upstream_url)}: {exc}")
+        mcp_trace.forward = ForwardOutcome.TIMEOUT
         raise HTTPException(
             status_code=504,
             detail="Upstream MCP server timed out",
@@ -10708,16 +11034,20 @@ async def mcp_proxy(
             f"mcp_proxy: upstream response for {redact_url(upstream_url)} not complete "
             f"after the {proxy_timeout}s overall deadline"
         )
+        mcp_trace.forward = ForwardOutcome.TIMEOUT
         raise HTTPException(
             status_code=504,
             detail="Upstream MCP server timed out",
         ) from exc
     except httpx.HTTPError as exc:
         logger.error(f"mcp_proxy: upstream error for {redact_url(upstream_url)}: {exc}")
+        mcp_trace.forward = ForwardOutcome.TRANSPORT_ERROR
         raise HTTPException(
             status_code=502,
             detail="Upstream MCP server error",
         ) from exc
+    finally:
+        mcp_trace.upstream_finished()
 
     is_sse_response = _is_sse_content_type(content_type)
     should_filter = _should_filter_tools_list(
@@ -10760,6 +11090,10 @@ async def mcp_proxy(
             is_sse_response,
             claims.get("connector_url", ""),
         )
+
+    if should_mark_private(incoming_method, status_code):
+        # skills/list and skills/get list one caller's skills: never shareable.
+        body_bytes = mark_results_private(body_bytes, is_sse_response)
 
     if not should_filter:
         # Forward the upstream body and content_type unchanged. Many MCP
@@ -10823,6 +11157,48 @@ async def mcp_proxy(
         parsed["result"] = result
 
     return JSONResponse(content=parsed, status_code=status_code, headers=response_headers)
+
+
+def _mcp_upstream_metric_outcome(
+    mcp_trace: McpSpanContext,
+) -> str:
+    """The ``outcome`` label for the upstream duration metric (see ``MCP_UPSTREAM_OUTCOMES``).
+
+    Read from the transport result and the upstream's HTTP status only, never from the
+    reply body, so the label is the same whether or not tracing is on.
+    """
+    if mcp_trace.forward is ForwardOutcome.TIMEOUT:
+        return "timeout"
+    if mcp_trace.forward is ForwardOutcome.BLOCKED:
+        return "egress_blocked"
+    status = mcp_trace.upstream_status
+    if mcp_trace.forward is ForwardOutcome.TRANSPORT_ERROR or status is None:
+        return "upstream_error"
+    if status >= 500:
+        return "upstream_5xx"
+    if status >= 400:
+        return "upstream_4xx"
+    return "ok"
+
+
+def _record_mcp_upstream_duration(
+    mcp_trace: McpSpanContext,
+) -> None:
+    """Count one upstream call on the duration metric, when the hop made one."""
+    if not mcp_trace.forwarded or mcp_trace.upstream_ms is None:
+        return
+    record_mcp_upstream_duration(mcp_trace.upstream_ms, _mcp_upstream_metric_outcome(mcp_trace))
+
+
+def _mcp_route_label(
+    virtual_backend: object,
+) -> str | None:
+    """Name the route kind a hop token asserts: direct, virtual, or unknown (legacy token)."""
+    if virtual_backend is True:
+        return "virtual"
+    if virtual_backend is False:
+        return "direct"
+    return None
 
 
 def _should_rewrite_mcp_apps_ui_domain(
@@ -11193,6 +11569,43 @@ def _generic_tls_verify() -> bool | str:
     return raw  # CA bundle path
 
 
+# The 502 detail when a generic upstream replies in a coding the hop cannot decode
+# while a stored credential is attached (see _generic_undecodable_reply).
+_GENERIC_UNDECODABLE_DETAIL: str = "Upstream returned an unsupported content encoding"
+
+
+def _vended_echo_forms(
+    vended_defaults: Mapping[str, str],
+) -> tuple[bytes, ...]:
+    """Every form of the vended upstream header values a backend might echo.
+
+    The registry vends the operator's stored header values only to attach them
+    to the outbound request, and the caller never supplied them. The hop removes
+    these forms from the response it relays, as the OpenAPI MCP bridge does.
+    """
+    secrets: list[str] = []
+    for value in vended_defaults.values():
+        secrets.extend(header_value_secrets(value))
+    return secret_forms(*secrets)
+
+
+def _redact_generic_response_headers(
+    headers: dict[str, str],
+    echo_forms: tuple[bytes, ...],
+) -> dict[str, str]:
+    """Replace vended credential forms in forwarded response header values."""
+    if not echo_forms:
+        return headers
+    text_forms = [form.decode("utf-8", "replace") for form in echo_forms]
+    marker = REDACTED.decode()
+    redacted: dict[str, str] = {}
+    for name, value in headers.items():
+        for form in text_forms:
+            value = value.replace(form, marker)
+        redacted[name] = value
+    return redacted
+
+
 def _select_forwarded_generic_response_headers(
     upstream_headers: Mapping[str, str],
     *,
@@ -11213,6 +11626,34 @@ def _select_forwarded_generic_response_headers(
         if lower in _FORWARDED_GENERIC_RESPONSE_HEADERS:
             selected[key] = value
     return selected
+
+
+def _generic_undecoded_encoding_header(
+    upstream_headers: Mapping[str, str],
+) -> dict[str, str]:
+    """The Content-Encoding a buffered generic reply still needs, if httpx left it encoded.
+
+    The buffered path reads the body with ``aiter_bytes`` and drops the framing
+    headers, because the body is normally decoded by then. A coding httpx has no
+    decoder for (Brotli in the auth-server image) stays encoded, so without its
+    header the client receives compressed bytes it cannot read. A reply on a hop
+    with a stored credential never gets here: ``_generic_undecodable_reply``
+    refuses it first.
+
+    httpx skips a coding it has no decoder for and still applies the ones it has,
+    so for ``br, gzip`` it removes the gzip layer and leaves a Brotli body. Only
+    the codings httpx skipped describe the body the client receives.
+
+    Returns:
+        ``{"Content-Encoding": <the skipped codings>}`` for a body still encoded,
+        otherwise ``{}``.
+    """
+    left_encoded = _unsupported_content_encodings(
+        _get_header_ci(upstream_headers, "content-encoding")
+    )
+    if left_encoded:
+        return {"Content-Encoding": ", ".join(left_encoded)}
+    return {}
 
 
 def _assert_outbound_host_pinned(
@@ -11242,6 +11683,39 @@ def _assert_outbound_host_pinned(
         raise HTTPException(status_code=400, detail="Proxy target host mismatch")
 
 
+def _assert_outbound_path_confined(
+    outbound_url: str,
+    pinned_upstream: str,
+) -> None:
+    """Assert the URL httpx will send stays under the pinned base path.
+
+    The host check above does not look at the path. Parse both URLs the way
+    httpx will send them (httpx resolves literal dot segments when it parses),
+    then refuse the outbound URL when its raw path still holds a dot segment or
+    a backslash in any encoding, when its path leaves the base path on a segment
+    boundary, or when it has a fragment the registered URL did not have. The
+    raw-path check covers the registered part too, so a target URL that itself
+    holds an encoded dot segment is refused; registration never needs one. The log
+    line names the base path only: the full URL can carry the registered query,
+    which may hold an operator key. Raises 400.
+    """
+    try:
+        out = httpx.URL(outbound_url)
+        base = httpx.URL(pinned_upstream)
+    except httpx.InvalidURL as exc:
+        logger.warning("generic_proxy: outbound URL could not be parsed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=400, detail="Proxy target path mismatch") from exc
+    raw_path = out.raw_path.split(b"?", 1)[0].decode("ascii", "replace")
+    base_path = base.path.rstrip("/")
+    inside = not base_path or out.path == base_path or out.path.startswith(base_path + "/")
+    if path_escapes_base(raw_path) or not inside or out.fragment != base.fragment:
+        logger.warning(
+            "generic_proxy: outbound path left the pinned base (base_path=%r)",
+            base_path,
+        )
+        raise HTTPException(status_code=400, detail="Proxy target path mismatch")
+
+
 def _build_generic_outbound_url(
     upstream_url: str,
     entity_path: str,
@@ -11256,9 +11730,11 @@ def _build_generic_outbound_url(
     appended in their original order, including duplicate and blank values.
 
     Confinement (SSRF): the sub-path is the route's entity_path with the bound
-    registered prefix removed. Reject any sub-path segment that is '..' or that
-    contains a scheme ('://') or userinfo ('@') before appending, then assert
-    post-build host equality at the call site. The pinned host is never replaced.
+    registered prefix removed. Before appending, reject a sub-path that
+    ``decoded_subpath_reject_reason`` refuses (a leftover ``%``, a dot segment in
+    any encoding, a backslash, a control character, ``?`` or ``#``) or that contains a scheme
+    (``://``) or userinfo (``@``). The call site then asserts the built URL's
+    host and path. The pinned host is never replaced.
     """
     norm_route = entity_path.strip("/")
     norm_bound = bound_registered_path.strip("/")
@@ -11269,9 +11745,13 @@ def _build_generic_outbound_url(
     else:
         raise HTTPException(status_code=400, detail="Entity path outside bound prefix")
 
-    if sub and (".." in sub.split("/") or "://" in sub or "@" in sub):
-        logger.warning("generic_proxy: illegal sub-path %r", sub)
-        raise HTTPException(status_code=400, detail="Illegal sub-path")
+    if sub:
+        reason = decoded_subpath_reject_reason(sub)
+        if reason is None and ("://" in sub or "@" in sub):
+            reason = "scheme or userinfo"
+        if reason:
+            logger.warning("generic_proxy: illegal sub-path (%s): %r", reason, sub[:200])
+            raise HTTPException(status_code=400, detail="Illegal sub-path")
 
     parsed = urllib.parse.urlsplit(upstream_url)
     outbound_path = parsed.path
@@ -11413,6 +11893,7 @@ async def _generic_proxy_streaming(
     forward_headers: dict[str, str],
     verify: bool | str,
     metrics_entity: str,
+    echo_forms: tuple[bytes, ...] = (),
 ) -> StreamingResponse:
     """Forward a proxied entity's response to the client incrementally (SSE/chunked).
 
@@ -11427,6 +11908,12 @@ async def _generic_proxy_streaming(
     Streaming has its own concurrency pool plus bounded queue wait, absolute
     duration, and raw-byte ceilings. follow_redirects stays False: a 30x is
     streamed back verbatim and the next hop re-enters the gateway for re-auth.
+
+    When ``echo_forms`` is non-empty (the hop attached vended upstream headers),
+    the body is read decoded instead of raw, so an echoed credential cannot hide
+    inside a compressed stream. Each chunk passes through a ``StreamRedactor``,
+    and the stale length/encoding framing headers are dropped as on the buffered
+    path. Without vended headers the raw stream is forwarded unchanged.
     """
     # Hold a semaphore slot for the WHOLE stream lifetime (acquired here, released
     # in the cleanup task), so long-lived streams still count against the
@@ -11471,10 +11958,11 @@ async def _generic_proxy_streaming(
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise TimeoutError("generic proxy stream duration exceeded before headers")
-        upstream_response = await asyncio.wait_for(
-            stream_ctx.__aenter__(),
-            timeout=min(remaining, _read_generic_stream_read_timeout_seconds()),
-        )
+        with _generic_backend_trace_context():
+            upstream_response = await asyncio.wait_for(
+                stream_ctx.__aenter__(),
+                timeout=min(remaining, _read_generic_stream_read_timeout_seconds()),
+            )
     except UrlValidationError as exc:
         # Guarded transport blocked the outbound at connect time (denied/rebound
         # IP). Release the semaphore/client, then surface a deliberate 502 instead
@@ -11522,16 +12010,27 @@ async def _generic_proxy_streaming(
         await _cleanup()
         raise
 
+    if _generic_undecodable_reply(upstream_response.headers, echo_forms, outbound_url):
+        await _cleanup()
+        record_generic_proxy_stream_outcome("upstream_error")
+        _record_hop_outcome("upstream_error")
+        raise HTTPException(status_code=502, detail=_GENERIC_UNDECODABLE_DETAIL)
+
     status_code = upstream_response.status_code
     content_type = upstream_response.headers.get("content-type", "application/octet-stream")
     response_headers = _select_forwarded_generic_response_headers(
-        dict(upstream_response.headers), preserve_body_framing=True
+        dict(upstream_response.headers), preserve_body_framing=not echo_forms
     )
+    response_headers = _redact_generic_response_headers(response_headers, echo_forms)
     response_headers.update(_GATEWAY_SET_SECURITY_HEADERS)
+    redactor = StreamRedactor(echo_forms) if echo_forms else None
 
     async def _body_iterator():
         total_bytes = 0
-        iterator = upstream_response.aiter_raw().__aiter__()
+        if redactor is None:
+            iterator = upstream_response.aiter_raw().__aiter__()
+        else:
+            iterator = upstream_response.aiter_bytes().__aiter__()
         try:
             while True:
                 remaining = deadline - asyncio.get_running_loop().time()
@@ -11558,7 +12057,16 @@ async def _generic_proxy_streaming(
                             status_code=413,
                             detail=f"Upstream stream exceeded {max_bytes} bytes",
                         )
-                    yield chunk
+                    if redactor is None:
+                        yield chunk
+                    else:
+                        released_bytes = redactor.feed(chunk)
+                        if released_bytes:
+                            yield released_bytes
+            if redactor is not None:
+                tail = redactor.flush()
+                if tail:
+                    yield tail
             record_generic_proxy_stream_outcome("completed")
             record_generic_proxy_request(metrics_entity, "ok")
         except TimeoutError:
@@ -11647,6 +12155,7 @@ async def generic_proxy(
         request.query_params.multi_items(),
     )
     _assert_outbound_host_pinned(outbound_url, upstream_url)
+    _assert_outbound_path_confined(outbound_url, upstream_url)
 
     try:
         request_body = await request.body()
@@ -11682,6 +12191,7 @@ async def generic_proxy(
     # marker (never a forgeable header); the secret values only cross via the
     # service-token-gated internal hop. FAIL CLOSED: if the vend fails, do NOT
     # forward the request unauthenticated.
+    echo_forms: tuple[bytes, ...] = ()
     if claims.get("has_upstream_auth"):
         generic_token = request.headers.get("X-Internal-Token-Generic", "")
         vended = await _vend_generic_upstream_headers(
@@ -11699,6 +12209,7 @@ async def generic_proxy(
             _record_hop_outcome("auth_unavailable")
             raise HTTPException(status_code=502, detail="Upstream auth unavailable")
         vended_defaults, overridable_names = vended
+        echo_forms = _vended_echo_forms(vended_defaults)
         # Apply the per-header overridable policy: fixed operator headers overwrite
         # any caller copy; overridable headers let the caller's value win (or fall
         # back to the operator default). Every safe caller header is re-admitted
@@ -11736,6 +12247,7 @@ async def generic_proxy(
             # The streaming path owns its terminal, so it needs the label the
             # wrapper resolved for this request.
             metrics_entity=_metrics_entity_type(entity_type),
+            echo_forms=echo_forms,
         )
 
     semaphore = _get_generic_proxy_semaphore()
@@ -11762,18 +12274,24 @@ async def generic_proxy(
                 follow_redirects=False,
                 verify=verify,
             ) as client:
-                async with client.stream(
-                    request.method,
-                    outbound_url,
-                    content=request_body,
-                    headers=forward_headers,
-                ) as upstream_response:
-                    body_bytes = await _read_bounded(upstream_response, max_body_bytes)
-                    status_code = upstream_response.status_code
-                    content_type = upstream_response.headers.get(
-                        "content-type", "application/octet-stream"
-                    )
-                    upstream_headers = dict(upstream_response.headers)
+                with _generic_backend_trace_context():
+                    async with client.stream(
+                        request.method,
+                        outbound_url,
+                        content=request_body,
+                        headers=forward_headers,
+                    ) as upstream_response:
+                        if _generic_undecodable_reply(
+                            upstream_response.headers, echo_forms, outbound_url
+                        ):
+                            _record_hop_outcome("upstream_error")
+                            raise HTTPException(status_code=502, detail=_GENERIC_UNDECODABLE_DETAIL)
+                        body_bytes = await _read_bounded(upstream_response, max_body_bytes)
+                        status_code = upstream_response.status_code
+                        content_type = upstream_response.headers.get(
+                            "content-type", "application/octet-stream"
+                        )
+                        upstream_headers = dict(upstream_response.headers)
         except HTTPException:
             raise
         except UrlValidationError as exc:
@@ -11812,6 +12330,13 @@ async def generic_proxy(
         semaphore.release()
 
     response_headers = _select_forwarded_generic_response_headers(upstream_headers)
+    # A body httpx could not decode is still encoded; give the client its coding back.
+    response_headers.update(_generic_undecoded_encoding_header(upstream_headers))
+    # The body was read decoded, so a vended credential echoed in it is visible
+    # here; remove it from the body and the forwarded header values.
+    if echo_forms:
+        body_bytes = redact(body_bytes, echo_forms)
+        response_headers = _redact_generic_response_headers(response_headers, echo_forms)
     # Gateway-set security headers win over anything the backend tried to set
     # (the allowlist already dropped backend CSP/framing, but set ours explicitly).
     response_headers.update(_GATEWAY_SET_SECURITY_HEADERS)

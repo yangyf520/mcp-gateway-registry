@@ -335,6 +335,8 @@ working in those areas.
   only headers. Actual ARD fetches use guarded transport; its domain wrapper
   delegates canonical URL/IP logic.
 - **Pin, do not just pre-check:** a URL check made before a connection (including one at token-mint time) does not stop a hostname that rebinds before the connect. Every connection to a registrant URL runs on a pinned transport: `guarded_async_client` for httpx, `GuardedHttpx2AsyncTransport` (`registry/utils/url_guard_httpx2.py`) for the MCP SDK's httpx2 client, and the auth server's `/mcp-proxy` hop for every MCP backend request, virtual ones included (nginx never `proxy_pass`es to a registrant URL). Pin that hop under the health check's profile (`proxy_profile_for_mcp_hop`, i.e. `PROXY_PROFILE` or the exact built-in), never a profile that admits private addresses by design, and give every process that builds it the same allowlist on every surface. A bare client is never correct for "trusted" internal traffic when the target comes from a registration.
+- **Trace context to registered servers:** an outbound call to a registrant URL carries no trace context unless the operator set `PROPAGATE_TRACE_CONTEXT_TO_BACKENDS`, and then only the `traceparent` on a hop that forwards a user's request. Calls the registry makes by itself never send it. The guarded transports enforce this through `registry/utils/outbound_trace_context.py`; a subprocess that calls a registered server gets `disable_tracing_for_subprocess`.
+- **Caller sub-paths on a pinned upstream:** a path check that compares strings must see the path the backend will see. nginx decodes the client path once and re-escapes `%`, and uvicorn decodes once more, so a `%` left in the handler's path means the client encoded it twice, and a literal `..` check misses `%2e%2e`. Check only the caller's part with `decoded_subpath_reject_reason` (`registry/utils/url_guard.py`), which refuses a leftover `%`, dot segments in any encoding, backslashes, control characters, `?` and `#`. Then check the built URL's path as httpx will send it, not only its host.
 - **Gateway self-proxy:** a public URL is not automatically a valid backend.
   For A2A Pull Card, `url` is the advertised gateway route and `proxy_pass_url`
   is the real backend. A raw-path-equivalent echo on the advertised listener is
@@ -367,6 +369,7 @@ working in those areas.
   `metadata.openapi_server`) is written only through that service. Enforce it in the
   `server_service` write path (`check_openapi_ownership`), not per route, and bind every
   credential vend to a destination it derives itself, never to the record's current target.
+- **Credentials do not follow a repoint:** any change to an outbound URL (`proxy_pass_url`, `proxy_target_url`, `mcp_endpoint`, `sse_endpoint`) clears the stored custom headers, backend credential, backend OAuth config and `obo_exchange` egress in the shared write path (`ServerService._clear_credentials_on_repoint`), whoever makes it, unless the same request supplies a new credential. Background work started after a write (the security scan) reads the stored record, never the route's pre-write dict. Every route that edits or toggles a server, legacy UI routes included, enforces scope AND ownership through `_require_server_owner_or_admin`.
 - **MCP backend identity:** preserve the exact registered path (including a
   legitimate trailing `/mcp`) across auth, signed proxy token, and vend; never
   strip a transport segment twice. Bind the exact outbound URL at credential
@@ -402,7 +405,11 @@ working in those areas.
   never from a naming convention: a slash-only filter left the slash-free
   `mcp-registry-admin`/`registry-admins` requestable on Helm, and each is a
   scope-document `_id` granting `server: "*"`. A provider that passes the
-  IdP's discovery document through inherits that IdP's DCR policy.
+  IdP's discovery document through inherits that IdP's DCR policy. Restrict
+  the grant types too: authorization code only. Refuse the implicit and
+  hybrid flows and the password grant at registration AND at the
+  authorization and token endpoints, so a client that already holds the flag
+  cannot use it.
 - **Response projection:** redaction + access checks must be uniform across the
   whole entity family (versions, bulk, discovery projections, search, admin-config
   reads) via one shared helper, not just the reported endpoint. Mutation success
@@ -440,8 +447,10 @@ working in those areas.
 - **Virtual MCP tools:** a backend tool's blocked override must be checked at
   every `tools/call` and `tools/list` boundary, including cached lists. Bind the
   decision to the mapped backend path and original tool name; unknown state denies.
-  A virtual server also applies the direct route's enabled + healthy gate to each
-  backend, and its backend locations clear the whole reserved-header set.
+  A virtual server also applies the direct route's enabled gate to each backend,
+  with a stricter health gate (healthy only, where a direct route also keeps a
+  server not yet checked), and its backend locations clear the whole
+  reserved-header set.
 - **Gateway-invented MCP names:** a tool the gateway synthesizes (the pre-consent `connect_mcpgw_<server>` tool) may get a relaxed authorization check only if the gateway answers it on every path and never forwards it, the match is on the one exact name, and the relaxation applies only on routes proven to reach the answering hop (direct, never virtual).
 - **Delegated tokens the gateway forwards:** a token the IdP mints for an upstream (OBO exchange) must be verified and refused if its `aud` overlaps the audiences the gateway's own validation accepts (read from the same `accepted_audiences()` list), or the upstream can replay it against the gateway. Its `sub` must equal the `sub` of the user's ingress token it was exchanged from.
 - **Caching an exchange result:** a cache in front of an IdP or upstream call skips that party's checks (signature, expiry, revocation). Serve a hit only when the gateway itself verified the exact input the call would have checked (the OBO cache requires the digest of the bearer `/validate` verified), bound the reuse window, and give the caching service a namespace-clamped store handle plus a namespace-scoped backend policy.
@@ -491,7 +500,7 @@ working in those areas.
   names from registry values must be injective encodings. A header only a NEW
   template sets/clears is forgeable behind an OLD one: honor it only with the
   marker under a new header name (`X-Validate-Binding-Secret`).
-- **Bridges to third-party APIs:** a library that copies inbound headers onto outbound requests (FastMCP OpenAPI tools do) must sit behind an inbound-header allowlist, so gateway identity, forwarding and routing headers never reach a third-party API. A built-in private target (airegistry-tools, the openapi-mcp container) is admitted only by exact entity identity, through a profile limited to that entity's URLs, never by host. A reserved hostname is not an identity: the same backend answers on its IP, so the openapi-mcp container also requires a per-slug admission marker that only that server's own routes and the registry's probes send. The bridge also redacts every form of the credential it attached from the response (body and headers, JSON-escaped forms included), because a backend may echo it back to the model. Its pooled backend clients keep no cookies, every final URL must stay inside the approved base URL (HTTPS when a key is sent), and a compressed response is refused before it is read.
+- **Bridges to third-party APIs:** a library that copies inbound headers onto outbound requests (FastMCP OpenAPI tools do) must sit behind an inbound-header allowlist, so gateway identity, forwarding and routing headers never reach a third-party API. A built-in private target (airegistry-tools, the openapi-mcp container) is admitted only by exact entity identity, through a profile limited to that entity's URLs, never by host. A reserved hostname is not an identity: the same backend answers on its IP, so the openapi-mcp container also requires a per-slug admission marker that only that server's own routes and the registry's probes send. The bridge also redacts every form of the credential it attached from the response (body and headers, JSON-escaped forms included), because a backend may echo it back to the model. The same holds for every hop that attaches a stored credential, the generic proxy included: use `registry/common/response_redaction.py`, and scan a streamed body decoded, never as raw compressed bytes. Its pooled backend clients keep no cookies, every final URL must stay inside the approved base URL (HTTPS when a key is sent), and a compressed response is refused before it is read.
 - **Database image cutover:** require explicit bootstrap intent and a verified snapshot of a stopped source. Commit restore completion with the data; `PG_VERSION` is not a completion receipt. Preserve interrupted data and reject intent changes until reviewed.
 - **Snapshot mounts:** on SELinux nodes, allow kubelet to relabel a reused PVC and enforce read-only access at the container mount. A read-only PVC source can retain another pod's label and block restore. Verify checksum stability and read-only container access.
 - **Database names:** validate configured role/database identifiers before startup, pass them as quoted data, and preserve exact spelling. On retained storage verify the selected database owner and nonprivileged role; migration overlays must not replace operator-selected names with example defaults.

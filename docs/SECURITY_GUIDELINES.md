@@ -134,6 +134,12 @@ sanitizer that isn't called) is equivalent to no check.
   warn at startup while it is enabled so it is not left on. Grep every service that
   handles the same input: one process silencing the query while a second still logs
   it leaves the text in the logs while an operator believes the flag stopped it.
+  (g) **A parser's error about registrant content** quotes that content. A PyYAML `MarkedYAMLError` prints a snippet of
+  the source around the failure, its `problem` text can name an anchor or an offending character, and a `Mark`'s `str()`
+  includes the snippet too. A SKILL.md or an uploaded spec can be private, so `logger.debug(f"...: {e}")` on such an
+  error writes it to the logs. Log the exception class and the mark's line and column (
+  `registry/services/skill_frontmatter.py` `_error_location`), and give your own rejection exceptions fixed reasons that
+  name no input.
 - **Never reflect an exception/stack trace into a response the caller sees**
   (CWE-209, CodeQL `py/stack-trace-exposure`). `HTTPException(detail=str(e))`,
   `return {"error": str(e)}` from a route, and `HTMLResponse(f"...{exc}...")` all
@@ -388,8 +394,13 @@ sanitizer that isn't called) is equivalent to no check.
 - **A pooled HTTP client shared by many callers must not keep cookies.** Each openapi-mcp target had one long-lived client, and its cookie jar stored a backend's `Set-Cookie` from one user's call and sent it on the next user's call, beside that user's own key (issue #2022, security review 2026-11-18). A backend that prefers the session cookie then answers as the first user. Give the client a jar that stores nothing (`url_guard.NoStoreCookieJar`) and drop `Set-Cookie` in the transport. Never clear a shared jar between calls instead: two concurrent calls race on it.
 - **Check the final outbound URL against the approved base, not only the configured one.** A credential bound to a base URL was compared with the target's configured base, while the request URL came from a spec path. A path such as `/../../other/collect`, or its percent-encoded form, which httpx2 does not resolve, sent the key to another path on the same origin. Refuse dot segments and backslashes in spec paths at admission, and in the transport refuse any URL whose origin differs from the base or whose path leaves the base path, before a credential is attached. Compare on a segment boundary, so `/v10` is not inside `/v1`. Require HTTPS for a credentialed call unless the operator allowlisted the host by name or IP literal.
 - **Refuse a compressed response before reading it when a size cap matters.** httpx decodes a gzip chunk in full before `aiter_bytes()` yields it, so a body of 8 KB became an 8 MB allocation before the 2 MiB cap could see it. Asking for `Accept-Encoding: identity` is not enough, because a server may ignore it: also refuse any `Content-Encoding` other than identity, before the first read. The spec fetch and the openapi-mcp transport both do this; `registry/health/service.py`'s discover reader still has the pattern.
+- **Refuse a reply the redactor cannot decode.** A hop that attached a stored credential reads the reply decoded, so the redactor can strip an echoed copy. httpx decodes only the codings it has a decoder for (`gzip` and `deflate` in the auth-server image, no Brotli), and passes any other coding through still compressed. The generic proxy then scanned compressed bytes, missed the credential, and dropped `Content-Encoding`, so a client could decompress the body and read the credential a backend echoed. #2204 refused such a reply on the `/mcp-proxy` hop; the generic proxy now does the same with `_generic_undecodable_reply`, on the buffered and the streaming path, before the body is read. Any hop that redacts a reply must check `_unsupported_content_encodings` first. A hop that attached no credential can forward the body as it came.
 - **A service that keeps a mirrored record in step must write only the fields it owns.** The OpenAPI MCP service read the whole `ServerInfo`, merged its own fields and wrote the snapshot back. An admin's disable or tool block that landed between the read and the write was undone. Use `server_service.update_server(..., updated_fields=[...])`, and treat a `False` return as a failed write.
 - **Refuse external references in an admitted document; do not rely on a library to ignore them.** An OpenAPI spec can carry `$ref` values that name a URL or a local file. FastMCP and openapi-core refuse them today (probed 2026-11-14: no request was made at conversion, listing or call), but that is library behavior a later version could change into an unguarded fetch or a file read. The registry's spec checks therefore refuse every `$ref` that is not a local `#/...` pointer before the spec is stored or converted, with a test that does not depend on the library. Apply the same rule to any document format with includes or references (JSON Schema, YAML includes, XML entities).
+
+- **Send no trace context to a registered server unless the operator opts in.** With tracing on, OpenTelemetry writes the gateway's trace id into every outgoing request: the httpx instrumentation adds a `traceparent` header, and the MCP SDK adds one to each JSON-RPC request's `params._meta`. A trace id tells a third party that the call exists in the operator's tracing system. #2193 stopped this on the `/mcp-proxy` hop, and a packet capture then found it on the registry's health checks and tool discovery, in the request body as well as the headers, and from the `mcp-scanner` subprocess, which inherits the registry's `opentelemetry-instrument` environment. The rule now lives in `registry/utils/outbound_trace_context.py`: the guarded transports block injection by default, the registry's MCP discovery session is blocked as a whole, scanner subprocesses run with `OTEL_SDK_DISABLED=true`, and only a proxy hop with `PROPAGATE_TRACE_CONTEXT_TO_BACKENDS=true` sends trace context, the `traceparent` alone. A new outbound path to a registrant URL inherits the block by using the guarded clients. A new subprocess that calls one must get `disable_tracing_for_subprocess`. Never pass the client's `tracestate` or `baggage` to a backend from a hop that forwards no client headers.
+
+- **Confine the path, not only the host.** The generic proxy hop appends the caller's sub-path to an entity's pinned upstream URL. Its two path checks refused only a literal `..` segment. nginx decodes the client path once and, on a `proxy_pass` with a URI part, re-escapes `%` before forwarding; uvicorn then decodes once more. A client that sends `%252e%252e` therefore reaches the handler with the text `%2e%2e`, which passes a literal check, and a backend that decodes the path resolves it as `..` while the request still carries the entity's stored upstream headers. The host check after the build compared scheme, host and port only, so nothing looked at the path. A `?` or `#` in the sub-path (sent as `%3F` or `%23`) also landed in the outbound path unescaped, which moved caller text into the query or pushed the registered query into a fragment. Check the caller's part of the path, never the registered prefix, with `decoded_subpath_reject_reason`: it refuses any `%` left after the one decode, `.` and `..` segments in plain and encoded form, backslashes, control characters, `?` and `#`. After building the URL, parse it as httpx will send it and check its path against the base path on a segment boundary (`_assert_outbound_path_confined` in `auth_server/server.py`). Keep one definition of a dot segment: `DOT_SEGMENT_RE` and `path_escapes_base` in `registry/utils/url_guard.py`, which the openapi-mcp transport and the OpenAPI spec check use too.
 
 ## Injection (nginx config generation, NoSQL/regex)
 
@@ -420,6 +431,8 @@ sanitizer that isn't called) is equivalent to no check.
 
 ## Authorization & ownership
 
+- **Every route that mutates a resource enforces scope AND ownership, the legacy ones included.** A route the web UI uses is held to the same rule as the documented API, and an ownership check belongs on every route that writes the record, not only the newest ones. For servers the shared helper is `_require_server_owner_or_admin` (`registry/api/server_routes.py`), called after the grant and access checks on the edit form and every toggle route. The server list returns `can_edit` / `can_toggle` computed from the same helpers, so the UI cannot drift from the routes. When an endpoint family gets an ownership change, list every route that writes the same record, older and UI-only ones first, and give each the same check.
+- **A stored credential must not follow a change to any outbound URL.** A backend credential, a backend OAuth config and an admin-approved OBO egress config are each entered or approved for one destination. Every outbound URL counts, including an explicit `mcp_endpoint` or `sse_endpoint`, because that is the URL the registry calls. `ServerService._clear_credentials_on_repoint` (with `clear_backend_credentials_on_repoint` in `registry/schemas/proxy_mixin.py`) compares every outbound URL by normalized identity and, on any change, clears custom headers, `auth_credential_encrypted` and `backend_oauth`, resets `obo_exchange` egress to `none`, and evicts the cached token, whoever makes the change, unless the same request supplies a new credential. Put the rule in the shared write path, not in one route. Never treat "supplied in this update" as fresh when a route refills blank values from storage (the edit form does that for custom headers), and treat an approval granted for one destination as a credential in this sense. Work that runs after a write, such as the registration security scan, reads the stored record, never the route's pre-write copy.
 - **A grant that widens what a user can SEE must stay off every path that lets
   them USE or CHANGE something.** `view_all` (issue #2099) lets a read-only admin
   skip per-asset visibility, and it is checked only on read paths, through
@@ -553,10 +566,13 @@ sanitizer that isn't called) is equivalent to no check.
   uses (`accepted_audiences()`), so a new way to accept a token also widens the
   refusal; a test pins any audience source the check does not cover.
 - **A virtual server must not route around a backend's enable state.** The
-  direct route only exists for an enabled, healthy server, and a failed security
-  scan disables the server. Any other path to the same backend (virtual-server
-  locations and tool mappings) must apply the same gate, or disabling a server
-  leaves it reachable through every virtual server that maps it.
+  direct route only exists for an enabled server that is healthy or not yet
+  checked (a failed health check removes it), and a failed security scan
+  disables the server. Any other path to the same backend (virtual-server
+  locations and tool mappings) must apply at least the same gate, or disabling a
+  server leaves it reachable through every virtual server that maps it. Virtual
+  servers apply a stricter health gate on purpose: they leave out a backend until
+  its health check passes.
 - **Never accept a credential as a URL query parameter.** Query strings land in
   access logs, the audit trail, and browser history. Take secrets via a request
   header or POST body; a credential that arrives in the query string should be
@@ -1069,6 +1085,7 @@ surface.
   are displayed to users. Review these for unsafe browser navigation separately. Without an egress policy, a native
   CIMD-only deployment retains its documented outbound risk.
 - Do not infer Keycloak service-account identity from `azp`, which user tokens also carry. Machine group enrichment from `idp_m2m_clients` runs only for a verified service-account token: the `client_id` claim equals `azp`, no `sid` is present, and `preferred_username` is `service-account-<azp>`. Any other Keycloak token relies on its signed group claims.
+- Restrict the grant types a self-registered client may hold, not only its scopes and mappers. Keycloak's OIDC registration accepts `implicit` and `password` grants and the hybrid response types, and stores the matching client flags. Reject them with the native `reject-implicit-grant` and `reject-ropc-grant` executors, which act at registration, update and runtime. Exclude bearer-token writes with a negated `client-updater-context` condition for `ByAuthenticatedUser`: the executors throw a NullPointerException when an Admin API create omits `implicitFlowEnabled`, which broke the registry's service-account creation. Keycloak reports an authenticated registration as `ByAuthenticatedUser` too, so those registrations are checked only at the authorization and token endpoints. Leave the policy `mode` unset, because STRICT skips a policy whose condition abstains and this condition abstains at the authorization and token endpoints.
 - Install and retain runtime deny before removing metadata enforcement or starting a disable sweep. Removing a CIMD
   metadata policy leaves saved clients usable through ordinary login and refresh. The native deny policy must cover
   saved and late-arriving clients at authorization, code exchange and refresh, including cleanup failures and CIMD-off.
@@ -1177,6 +1194,9 @@ surface.
   the revision format), producing an inconsistent, non-reproducible lockfile. Do
   not run `uv run` between relock and commit — it re-resolves the root lock against
   the older committed cutoff and silently strips the freshly-written header.
+- **Pass the release cutoff to npm and validate the generated lockfiles.** `make npm-update-locks` passes the seven-day
+  cutoff to `npm update` through `--before` and checks each lockfile with a dry run of `npm ci`. If an npm update or
+  check fails, the weekly workflow discards the npm batch and can still publish the uv updates.
 - **A dangerous operational toggle** (disabling TLS, wiping data) must require an
   explicit acknowledgement flag AND a fail-closed environment guard (e.g.
   localhost-only). Setup scripts must force credential rotation (`temporary:
@@ -1291,7 +1311,12 @@ the drift between copies is the hole.
   re-validated per redirect). IP category policy plus literal/tunnel unwrapping
   live in `registry/utils/url_guard.py`; URL identity uses
   `normalize_url_identity()`, and safe URL logging uses
-  `registry.common.log_redaction.redact_url()`. Pick the profile:
+  `registry.common.log_redaction.redact_url()`. A credential the gateway
+  attached is scrubbed from the response with
+  `registry/common/response_redaction.py` (`secret_forms`, `redact`,
+  `StreamRedactor` for streamed bodies). Dot segments in a URL path go
+  through `path_escapes_base()`, and a caller sub-path appended to a pinned
+  upstream goes through `decoded_subpath_reject_reason()`. Pick the profile:
   `SKILL_PROFILE` (skill/doc fetches), `PROXY_PROFILE` (server/agent targets,
   including the auth server's MCP proxy hop via `proxy_profile_for_mcp_hop`),
   `FEDERATION_PROFILE` (credentialed federation), or the HTTPS-only empty-

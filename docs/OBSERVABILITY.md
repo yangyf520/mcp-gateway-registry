@@ -10,6 +10,7 @@ investigations operators most often need to run.
 - [Configuration](#configuration)
 - [Metric inventory](#metric-inventory)
 - [Query cookbook](#query-cookbook)
+- [MCP spans](#mcp-spans)
 - [Verifying the migration is working](#verifying-the-migration-is-working)
 - [Troubleshooting](#troubleshooting)
 
@@ -355,6 +356,7 @@ Both counters are correct at once: `/validate` did succeed, and the request stil
 | `mcpgw_registry_auth_request_duration_milliseconds` (`_count`, `_sum`, `_bucket`) | auth-server | `success`, `method`, `target_kind` | Auth /validate latency. Carries **no `server` label**: the histogram holds 16 `le` buckets plus `_count` and `_sum`, so a per-target label would cost 18 series per combination where the counter costs 1, and `/validate` does the same work for every target — a token check and a scope lookup. Group by `target_kind`. Per-endpoint hop latency is a separate metric |
 | `tool_execution_duration_milliseconds` | auth-server | same as `mcpgw_registry_tool_execution_total` | Tool call latency at auth layer |
 | `mcpgw_registry_protocol_latency_milliseconds` | auth-server | `flow_step`, `server_name` | Time between MCP protocol stages (init → tools/list, etc.) |
+| `mcpgw_registry_mcp_upstream_duration_milliseconds` (`_count`, `_sum`, `_bucket`) | auth-server (`/mcp-proxy`) | `outcome` (`ok`, `upstream_4xx`, `upstream_5xx`, `upstream_error`, `timeout`, `egress_blocked`) | Time the MCP proxy hop spends on the upstream call, from sending the request to reading the whole reply. Recorded with or without tracing. Calls the gateway answers itself are not counted. The outcome comes from the transport result and the upstream's HTTP status, so a tool that fails inside an HTTP 200 counts as `ok`; the span's `mcpgw.forward.outcome` tells the two apart. Carries no `server` label, for the same series-count reason as the auth request histogram; per-server upstream time is the `mcpgw.upstream.duration_ms` span attribute |
 | `mcpgw_registry_operation_duration_milliseconds` | registry middleware | same as `mcpgw_registry_operation_total` | Registry API operation latency |
 | `mcpgw_registry_tool_discovery_duration_milliseconds` | registry middleware | same as `tool_discovery_total` | Semantic search latency |
 | `peer_sync_duration_seconds` | registry | `peer_id`, `success` | Peer sync operation duration |
@@ -367,6 +369,7 @@ Both counters are correct at once: `/validate` did succeed, and the request stil
 |---|---|---|---|
 | `http_server_duration_milliseconds` | every service | `http_method`, `http_target`, `http_status_code`, `http_scheme`, `http_host`, `http_server_name`, `net_host_port`, `http_flavor` | Per-route HTTP request latency |
 | `http_server_active_requests` | every service | same | In-flight requests right now |
+| `http_client_duration_milliseconds` | every service | `http_method`, `http_scheme`, `http_status_code` | Outgoing httpx request latency. On the auth server it does not include the MCP proxy hop's upstream calls, because the hop suppresses the httpx instrumentation for them: use `mcpgw_registry_mcp_upstream_duration_milliseconds` |
 
 > Note on `http_target`: this is the **raw URL path** (e.g.
 > `/api/servers/airegistry-tools/rating`), not the FastAPI route template
@@ -958,6 +961,78 @@ Don't set `OTEL_EXPORTER_PROMETHEUS_HOST`, don't set `OTEL_EXPORTER_OTLP_ENDPOIN
 The bootstrap helpers will detect the unset state and leave the SDK in
 NoOp mode. Every `Counter.add()` and `Histogram.record()` call across the
 codebase becomes a zero-cost no-op.
+
+## MCP spans
+
+The auth server's HTTP spans come from the FastAPI auto-instrumentation. Two of them carry an MCP call: `GET /validate`, the authorization check nginx makes before it forwards a request, and `POST /mcp-proxy/{server_name}`, the hop that forwards the request to the MCP server. The gateway adds MCP attributes to those two spans, so you can search and group by method, tool and server, and tell a tool that failed from an HTTP 200. Nothing changes without a tracer provider: with no `OTEL_EXPORTER_OTLP_ENDPOINT` (or another exporter), the attributes are not computed.
+
+| Attribute | Set on | Meaning |
+|---|---|---|
+| `mcp.method.name` | both | JSON-RPC method, such as `tools/call` or `tools/list`. |
+| `gen_ai.tool.name` | both | Tool name, for `tools/call`. |
+| `gen_ai.operation.name` | both | `execute_tool`, for `tools/call`. |
+| `gen_ai.prompt.name` | both | Prompt name, for `prompts/get`. |
+| `jsonrpc.request.id` | both | The request's JSON-RPC `id`, as a string. |
+| `mcp.protocol.version` | both | The `MCP-Protocol-Version` header when the client sends a dated version such as `2026-07-28`; any other value is dropped. |
+| `mcpgw.server` | both | The server path. On `/mcp-proxy` it is the registered path from the signed hop token. On `/validate` it is the path the client requested, recorded before the scope check, so a denied request shows the path it asked for. |
+| `mcpgw.route` | both | `direct`, or `virtual` for a backend hop of a virtual server. |
+| `mcpgw.request.id` | both | The gateway's audit request id. The `/validate` span and its `/mcp-proxy` span carry the same value, so you can join the two traces on it. It equals the `request_id` of the `/validate` MCP access audit record, so a span can be matched to its audit record. |
+| `mcpgw.authorization.outcome` | both | `allowed`, `denied` (403) or `unauthenticated` (401). |
+| `mcpgw.forward.outcome` | `/mcp-proxy` | `success`, `mcp_error` (the reply has a JSON-RPC `error`), `tool_error` (the reply has `result.isError`), `upstream_http_error`, `timeout`, `transport_error` (also used when a failure comes after the upstream call started, such as an oversized reply), `blocked` (the egress guard refused the destination), `local` (the gateway answered itself, for example a consent prompt), `unknown` (the upstream replied but the body was too large or too nested to read, so success cannot be confirmed) or `not_forwarded` (refused before any upstream call). |
+| `mcpgw.upstream.duration_ms` | `/mcp-proxy` | Time spent on the upstream call. The span's own duration includes authorization, credential vending and filtering. |
+| `rpc.status_code` | `/mcp-proxy` | The JSON-RPC error code, when the reply carries one. Only a 32-bit integer is copied from the upstream; any other value is recorded as `other`. |
+| `server.address` | upstream `CLIENT` span | The upstream MCP server's host name, from the registered URL. Never the path, query, port or user info. |
+| `http.response.status_code` | upstream `CLIENT` span | The upstream's HTTP status. Absent when the upstream never answered (timeout, refused connection, blocked destination). |
+| `error.type` | both | Set only on failure: the JSON-RPC error code, the outcome name (`timeout`, `tool_error`, `denied`, ...) or the HTTP status of a 5xx. The span status is `ERROR` too. |
+
+### What is not recorded
+
+Only metadata is attached. The gateway never records tool arguments, results, resource URIs, prompt variables, the `Mcp-Session-Id`, tokens or other credentials, or the caller's identity. Values that come from the client (method, tool and prompt names, ids) have control, format (bidi override, zero-width) and line-separator characters removed and are cut to 128 characters. Nothing the upstream sends is copied into a span except an integer error code and the HTTP status. The `/mcp-proxy` server span is named `POST /mcp-proxy/<server>` (for example `POST /mcp-proxy/otel-echo`), using the registered server path from the signed hop token, so there is one name per registered server. Its `http.route` attribute keeps the route pattern. The `/validate` span keeps its generic name, and the upstream call span is named for the method alone, so tool names never become span names. A request refused before the token is verified keeps the route-pattern name, because the path is not trusted until then. Group by `mcp.method.name` and `gen_ai.tool.name` for the tool.
+
+### Which routes are covered
+
+Every MCP request goes through `/validate` and then `/mcp-proxy`, so every route is covered the same way:
+
+- **Direct routes** (`/<server>/mcp`): one `/validate` span and one `/mcp-proxy` span, with `mcpgw.route=direct`.
+- **Virtual servers**: one `/validate` span for the client's request, then one `/mcp-proxy` span for each backend the virtual router calls, with `mcpgw.route=virtual` and the backend's `mcpgw.server`. A merged `tools/list` produces several `/mcp-proxy` spans.
+- **Gateway-answered calls** (consent prompts, unsupported streaming methods): the `/mcp-proxy` span has `mcpgw.forward.outcome=local` and no upstream duration.
+- **Not covered:** non-MCP generic proxy requests get the authorization outcome only. A SaaS backend that exports no spans appears only as the gateway's `CLIENT` span and its `mcpgw.upstream.duration_ms`.
+
+### Linking `/validate` and `/mcp-proxy`
+
+nginx makes two HTTP requests for one MCP call, so the authorization span (`/validate`) and the forwarding span (`/mcp-proxy`) start as two traces unless the client sends a `traceparent` header. The gateway links them itself:
+
+- `/validate` signs its span's trace id, span id and sampling flag into the hop token as the `trace` claim (about 130 bytes of the 40 KiB token limit). The claim is signed, so a client cannot point the link at another trace.
+- `/mcp-proxy` adds a span link from its span to that `/validate` span. Open either one in your tracing backend and follow the link. A backend that does not show links can still join the two on `mcpgw.request.id`.
+- The link is a correlation aid only. Nothing authorizes on it, and a token without it (a rolling deploy) simply has no link.
+
+### The upstream call
+
+When the proxy forwards a request it opens a `CLIENT` span for the upstream call, as a child of the `/mcp-proxy` span. It is named for the MCP method (for example `tools/call`), with the tool name as the `gen_ai.tool.name` attribute. It carries the same MCP attributes, `mcpgw.forward.outcome`, `rpc.status_code` and `error.type`, plus `server.address` and `http.response.status_code` for the upstream. Its duration runs from the start of the upstream call until the gateway has built its reply, so for the upstream time alone use `mcpgw.upstream.duration_ms`. A backend that exports no spans is still visible as this span.
+
+To make a backend that does export spans appear under it, set `PROPAGATE_TRACE_CONTEXT_TO_BACKENDS=true` on the auth server. The proxy then sends the call span's `traceparent` to the backend, replacing the client's `traceparent` and `tracestate` (`baggage` is not changed). The trace id stays the one the request arrived with: the client's when it sent a `traceparent`, a new one when it did not. Only the span id is the gateway's.
+
+It is off by default. With it off, the proxy sends the backend whatever `traceparent` the client sent and adds none of its own. Leave it off for backends you do not run: a trace id tells a third-party service that the call exists in your tracing system.
+
+**Behavior change for deployments with tracing on.** The `opentelemetry-instrument` wrapper auto-instruments httpx, which writes its own `traceparent` on every outgoing request. Before this setting existed, a deployment with `OTEL_EXPORTER_OTLP_ENDPOINT` set therefore sent a trace context to every backend. The proxy now suppresses that auto-instrumentation for the upstream call, for sampled and unsampled requests alike, so a backend receives a trace context only when the setting is on. If you relied on backend spans appearing under the gateway's, set `PROPAGATE_TRACE_CONTEXT_TO_BACKENDS=true`. The suppression also removes the httpx instrumentation's own `CLIENT` span and its `http.client.*` metrics for the upstream call. The gateway's `CLIENT` span described above takes the place of that span, with the backend host and HTTP status. For upstream latency as a metric, chart `mcpgw_registry_mcp_upstream_duration_milliseconds` instead of `http_client_duration_milliseconds`; it is recorded whether or not tracing is on. For one call's upstream time, read `mcpgw.upstream.duration_ms` on the span.
+
+The setting has no effect when no tracer provider is configured. The parameter is listed in [unified-parameter-reference.md](unified-parameter-reference.md).
+
+**Who picks the trace id.** FastAPI continues a trace from a client's `traceparent`, and nginx passes that header to both `/validate` and `/mcp-proxy`. A caller can therefore choose the trace id its request's spans appear under, and its sampled flag. The span link added by the gateway is signed and cannot be forged, but the caller still decides which trace the `/validate` span sits in. Do not treat trace membership as proof of who made a request.
+
+## Trace context on outbound calls
+
+With tracing on, OpenTelemetry writes the current trace context into outgoing requests: the httpx auto-instrumentation adds `traceparent` and `tracestate` headers, and the MCP SDK adds the same values to each JSON-RPC request's `params._meta`. A trace id tells the receiving service that the call exists in your tracing system, so the gateway sends one to a registered server only when you ask for it.
+
+| Outbound call | Trace context sent |
+|---|---|
+| `/mcp-proxy` hop to an MCP server (direct and virtual routes) | Only with `PROPAGATE_TRACE_CONTEXT_TO_BACKENDS=true`, as described in [The upstream call](#the-upstream-call). With it off, the client's own `traceparent` passes through unchanged. |
+| Generic proxy to a skill, agent or custom-entity backend | Only with `PROPAGATE_TRACE_CONTEXT_TO_BACKENDS=true`, and then only the gateway's `traceparent`. The generic proxy never forwards the client's trace headers, and with the setting on it does not pass on the `tracestate` or `baggage` that came in with the client's request either. |
+| Registry health checks, tool discovery, agent card and skill fetches, skill scans, federation, OAuth token endpoints and other calls the registry or auth server makes by itself through its guarded HTTP clients | Never, whatever the setting. No user request is being continued. |
+| Security scans of MCP servers and agents, which run the `mcp-scanner` and `a2a-scanner` tools as subprocesses | Never. The registry starts them with `OTEL_SDK_DISABLED=true`, because a subprocess inherits the `opentelemetry-instrument` environment and would otherwise trace and send trace context on its own. The registry still records its own span for the scan. |
+| Internal calls between gateway services (for example the auth server's call to the registry for an egress token) | Yes, as before, so one trace still covers the gateway's own services. |
+
+The rule is enforced in the guarded transports every call to a registrant URL goes through (`registry/utils/url_guard.py`, `registry/utils/url_guard_httpx2.py`) and around the registry's MCP discovery session, using `registry/utils/outbound_trace_context.py`. The scanner subprocesses get the same result from their environment. The gateway still records its own spans for these calls, including the httpx client spans and `http.client.*` metrics for calls other than the `/mcp-proxy` hop. Only the trace context written into the request changes. The setting is listed in [unified-parameter-reference.md](unified-parameter-reference.md).
 
 ## Adding a graphical trace UI
 

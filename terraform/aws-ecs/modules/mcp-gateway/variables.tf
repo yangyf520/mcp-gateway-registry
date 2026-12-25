@@ -41,19 +41,19 @@ variable "task_execution_role_arn" {
 variable "registry_image_uri" {
   description = "Container image URI for registry service (defaults to pre-built image from public ECR)"
   type        = string
-  default     = "public.ecr.aws/p3v1o3c6/registry:1.39.0"
+  default     = "public.ecr.aws/p3v1o3c6/registry:1.41.0"
 }
 
 variable "auth_server_image_uri" {
   description = "Container image URI for auth server service (defaults to pre-built image from public ECR)"
   type        = string
-  default     = "public.ecr.aws/p3v1o3c6/auth-server:1.39.0"
+  default     = "public.ecr.aws/p3v1o3c6/auth-server:1.41.0"
 }
 
 variable "mcpgw_image_uri" {
   description = "Container image URI for mcpgw service (defaults to pre-built image from public ECR)"
   type        = string
-  default     = "public.ecr.aws/p3v1o3c6/mcpgw:1.39.0"
+  default     = "public.ecr.aws/p3v1o3c6/mcpgw:1.41.0"
 }
 
 variable "enable_demo_servers" {
@@ -199,7 +199,6 @@ variable "alb_logs_bucket" {
 variable "ingress_cidr_blocks" {
   description = "List of CIDR blocks allowed to access the ALB (main ALB + auth server + registry)"
   type        = list(string)
-  default     = ["0.0.0.0/0"]
 }
 
 variable "certificate_arn" {
@@ -551,6 +550,14 @@ variable "bind_host" {
 # this defaults to false and both the registry and mcpgw warn at startup when on.
 variable "search_log_query_text" {
   description = "Log the raw user search query at INFO in the registry and mcpgw (debug only)"
+  type        = bool
+  default     = false
+}
+
+# Serve the MCP Skills extension (SEP-2640) from mcpgw: skills/list, skills/get,
+# and skill:// resources. Off by default. See docs/skills-over-mcp.md.
+variable "mcpgw_skills_extension_enabled" {
+  description = "Serve the MCP Skills extension (skills/list, skills/get, skill:// resources) from the mcpgw server"
   type        = bool
   default     = false
 }
@@ -1294,6 +1301,27 @@ variable "allow_caller_supplied_asset_id" {
   default     = false
 }
 
+# Search: exact matches for hyphenated and dotted query terms first (issue #2184)
+variable "search_exact_term_first_enabled" {
+  description = "List search results holding a hyphenated or dotted query term in their name, path, tags or metadata first. false restores the previous ranking. Default: true."
+  type        = bool
+  default     = true
+}
+
+# SKILL.md frontmatter validation on skill register and update
+variable "skill_frontmatter_validation_enabled" {
+  description = "Reject a skill registration (or a URL-changing update) with 400 when the SKILL.md frontmatter name differs from its folder or the registry name, the description is empty, or the MCP Skills extension could not list it. OFF by default. Default: false."
+  type        = bool
+  default     = false
+}
+
+# Accept new skill content at an unchanged URL (issue #2200)
+variable "skill_update_refetch_enabled" {
+  description = "Allow a skill update with accept_new_content=true to fetch the skill's files again at an unchanged URL, record them as the new baseline and clear drift; the content is withheld until a scan of those bytes passes. false makes such a request fail with 400. Default: true."
+  type        = bool
+  default     = true
+}
+
 # Registration gate / admission control (issue #809)
 variable "registration_gate_enabled" {
   description = "Enable registration gate (admission control). Default: false."
@@ -1645,6 +1673,12 @@ variable "mcp_proxy_max_body_bytes" {
   default     = 2097152
 }
 
+variable "propagate_trace_context_to_backends" {
+  description = "Send the gateway's W3C trace context on requests the auth server proxies to a backend (MCP servers, and skills, agents and custom entities on the generic proxy), so a backend that exports spans appears under the gateway's trace. Off by default: a trace id tells a third-party backend that the call exists in your tracing system. Calls the registry makes by itself (health checks, tool discovery, fetches) never send trace context. No effect without a tracer provider. Default false."
+  type        = bool
+  default     = false
+}
+
 variable "mcp_proxy_timeout" {
   description = "Timeout (seconds) for the auth-server proxy hop's upstream MCP request. Raise for servers with long-running tools. Minimum 1. Default 30. Values above 60 also require raising proxy_read_timeout on the generated /mcp-proxy/ nginx blocks (they inherit nginx's 60s default)."
   type        = number
@@ -1718,6 +1752,22 @@ variable "mcp_advertised_scopes" {
   EOT
   type        = string
   default     = "profile email offline_access"
+}
+
+variable "per_server_prm_all_providers" {
+  description = <<-EOT
+    Serve a per-server RFC 9728 protected-resource metadata document for every
+    enabled server on every auth provider, and point the 401 `resource_metadata`
+    of every server at it. Default false keeps the historical gating
+    (obo_exchange servers on any provider, every server on Entra). Clients then
+    send resource=<server URL> to the IdP. Both the registry and auth-server
+    tasks get the setting, and the auth server then also accepts a token whose
+    audience is that server's URL, so sign-in works whether the IdP honors
+    `resource` or ignores it. An IdP that rejects a `resource` value it does not
+    know fails the sign-in, so test with yours first.
+  EOT
+  type        = bool
+  default     = false
 }
 
 variable "ide_oauth_client_id" {

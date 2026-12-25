@@ -88,6 +88,7 @@ CONFIG_GROUPS: dict[str, dict[str, Any]] = {
             ("ide_oauth_client_id", "IDE OAuth Client ID", False),
             ("ide_oauth_callback_port", "IDE OAuth Callback Port", False),
             ("ide_connect_scope", "Claude Code Connect Scope", False),
+            ("per_server_prm_all_providers", "Per-server PRM for All Providers", False),
             ("registry_static_token_auth_enabled", "Static Token Auth Enabled", False),
             ("registry_api_token", "Registry API Token", True),
             ("registry_api_keys", "Registry API Keys", True),
@@ -99,6 +100,7 @@ CONFIG_GROUPS: dict[str, dict[str, Any]] = {
             ("mcp_tools_list_filter_enabled", "MCP tools/list Filter Enabled", False),
             ("mcp_proxy_max_body_bytes", "MCP Proxy Max Body Bytes", False),
             ("mcp_proxy_timeout", "MCP Proxy Timeout (seconds)", False),
+            ("propagate_trace_context_to_backends", "Propagate Trace Context to Backends", False),
             ("tool_filter_audit_log_level", "Tool Filter Audit Log Level", False),
             # Tool access listing (issue #2102)
             ("tool_access_owner_view", "Tool Access Owner View", False),
@@ -184,6 +186,7 @@ CONFIG_GROUPS: dict[str, dict[str, Any]] = {
             ("embeddings_aws_region", "AWS Region", False),
             ("vector_search_ef_search", "Vector Search EF", False),
             ("search_log_query_text", "Log Raw Search Query", False),
+            ("search_exact_term_first_enabled", "Exact Term First", False),
             ("embeddings_api_key", "API Key", True),
             ("embeddings_secret_key", "Secret Key", True),
             ("embeddings_auth_mode", "Auth Mode", False),
@@ -439,6 +442,14 @@ CONFIG_GROUPS: dict[str, dict[str, Any]] = {
             ("openapi_mcp_max_tools_per_target", "Max Tools Per Target", False),
             ("openapi_mcp_spec_max_bytes", "Max Spec Size (bytes)", False),
             ("openapi_mcp_reconcile_interval_seconds", "Reconcile Interval (s)", False),
+        ],
+    },
+    "skills": {
+        "title": "Skills",
+        "order": 32,
+        "fields": [
+            ("skill_frontmatter_validation_enabled", "SKILL.md Frontmatter Validation", False),
+            ("skill_update_refetch_enabled", "Refetch Skill Content on Update", False),
         ],
     },
     "update_check": {

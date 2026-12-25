@@ -1,7 +1,5 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import axios from 'axios';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import {
   SparklesIcon,
   PencilIcon,
@@ -21,27 +19,70 @@ import {
   ShieldCheckIcon,
   ShieldExclamationIcon,
 } from '@heroicons/react/24/outline';
-import { Skill, SkillResourceManifest } from '../types/skill';
+import { Skill, SkillMdContentResponse, SkillResourceManifest } from '../types/skill';
 import StatusBadge from './StatusBadge';
 import StarRatingWidget from './StarRatingWidget';
 import SecurityScanModal from './SecurityScanModal';
 import useEscapeKey from '../hooks/useEscapeKey';
 import ResourceBoundTokenButton from './ResourceBoundTokenButton';
 import SkillResources from './SkillResources';
+import SkillMdView from './SkillMdView';
+import SkillMcpStatusBadge from './SkillMcpStatusBadge';
 import ProxyConnectButton from './ProxyConnectButton';
-import { SafeLink, safeMarkdownAnchor } from './SafeLink';
+import { SafeLink } from './SafeLink';
 import { toScanSummary } from '../utils/securityScan';
 import { readOnlyAdminDenial } from '../utils/readOnlyAdmin';
+import { SkillMdDocument, toSkillMdDocument } from '../utils/skillMdDocument';
 
 /**
  * Props for the SkillCard component.
  */
+// Why the content route returned 409 for a skill (issue #2200).
+type ContentHold = 'drifted' | 'scan_pending' | 'scan_failed' | 'unfingerprinted';
+
+const contentHoldFromDetail = (detail: string): ContentHold => {
+  if (detail.includes('waiting for its security scan')) return 'scan_pending';
+  if (detail.includes('did not pass its security scan')) return 'scan_failed';
+  if (detail.includes('has no fingerprint')) return 'unfingerprinted';
+  return 'drifted';
+};
+
+const CONTENT_HOLD_TITLES: Record<ContentHold, string> = {
+  drifted: 'Content changed at the source',
+  scan_pending: 'Waiting for the security scan',
+  scan_failed: 'Security scan failed',
+  unfingerprinted: 'File not approved',
+};
+
+const contentHoldMessage = (
+  hold: ContentHold,
+  detail: string,
+  canAccept: boolean,
+): string => {
+  const lines = [`> **${CONTENT_HOLD_TITLES[hold]}**`, '>', `> ${detail}`];
+  if (hold === 'scan_pending') {
+    lines.push('>', '> The content is served once the scan passes, usually within a few seconds.');
+  } else if (canAccept) {
+    lines.push(
+      '>',
+      '> Review the change at the source. To approve what is there now, choose ' +
+        '**Accept new content**: the registry fetches it again, scans every file, ' +
+        'and serves it once the scan passes.'
+    );
+  } else {
+    lines.push('>', "> Ask the skill's owner or an administrator to accept the new content.");
+  }
+  return lines.join('\n');
+};
+
 interface SkillCardProps {
   skill: Skill & { [key: string]: any };
   onToggle: (path: string, enabled: boolean) => void;
   onEdit?: (skill: Skill) => void;
   onDelete?: (path: string) => void;
   canModify?: boolean;
+  // Admins may release content that failed its scan after reviewing the findings.
+  isAdmin?: boolean;
   canToggle?: boolean;
   canHealthCheck?: boolean;
   onRefreshSuccess?: () => void;
@@ -49,37 +90,6 @@ interface SkillCardProps {
   onSkillUpdate?: (path: string, updates: Partial<Skill>) => void;
   authToken?: string | null;
 }
-
-// Helper function to parse YAML frontmatter from markdown
-const parseYamlFrontmatter = (content: string): { frontmatter: Record<string, string> | null; body: string } => {
-  // Check if content starts with --- (YAML frontmatter delimiter)
-  const frontmatterRegex = /^---\s*\n([\s\S]*?)\n---\s*\n([\s\S]*)$/;
-  const match = content.match(frontmatterRegex);
-
-  if (match) {
-    const yamlContent = match[1];
-    const body = match[2];
-
-    // Simple YAML parsing for key: value pairs
-    const frontmatter: Record<string, string> = {};
-    const lines = yamlContent.split('\n');
-    for (const line of lines) {
-      const colonIndex = line.indexOf(':');
-      if (colonIndex > 0) {
-        const key = line.substring(0, colonIndex).trim();
-        const value = line.substring(colonIndex + 1).trim();
-        if (key && value) {
-          frontmatter[key] = value;
-        }
-      }
-    }
-
-    return { frontmatter: Object.keys(frontmatter).length > 0 ? frontmatter : null, body };
-  }
-
-  return { frontmatter: null, body: content };
-};
-
 
 // Helper function to format time since last checked
 const formatTimeSince = (timestamp: string | null | undefined): string | null => {
@@ -127,19 +137,27 @@ const SkillCard: React.FC<SkillCardProps> = React.memo(({
   onEdit,
   onDelete,
   canModify,
+  isAdmin = false,
   canToggle = true,
   canHealthCheck = true,
+  onRefreshSuccess,
   onShowToast,
   onSkillUpdate,
   authToken
 }) => {
   const [showDetails, setShowDetails] = useState(false);
   const [loadingDetails, setLoadingDetails] = useState(false);
-  const [skillMdContent, setSkillMdContent] = useState<string | null>(null);
+  // The registry splits and parses the frontmatter; see utils/skillMdDocument.
+  const [skillMd, setSkillMd] = useState<SkillMdDocument | null>(null);
+  const skillMdContent = skillMd?.content || null;
   // resource_manifest is exposed by /content but NOT by the listing schema
   // (SkillInfo). Capture it from the same /content fetch the modal already
   // makes so the Resources section can render against the modal-scoped data.
   const [resourceManifest, setResourceManifest] = useState<SkillResourceManifest | null>(null);
+  // Why the registry withheld this skill's content (issue #2200), or null when it was served.
+  const [contentHold, setContentHold] = useState<ContentHold | null>(null);
+  const [acceptingContent, setAcceptingContent] = useState(false);
+  const [releasingContent, setReleasingContent] = useState(false);
 
   useEscapeKey(() => setShowDetails(false), showDetails);
   const [loadingToolCheck, setLoadingToolCheck] = useState(false);
@@ -231,33 +249,138 @@ const SkillCard: React.FC<SkillCardProps> = React.memo(({
   const handleViewDetails = useCallback(async () => {
     setShowDetails(true);
     setLoadingDetails(true);
-    setSkillMdContent(null);
+    setSkillMd(null);
     setResourceManifest(null);
+    setContentHold(null);
 
     try {
       // Fetch SKILL.md content via backend proxy to avoid CORS issues
       const headers = authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
-      const response = await axios.get(
+      const response = await axios.get<SkillMdContentResponse>(
         `/api/skills${skillApiPath}/content`,
-        headers ? { headers } : undefined
+        { params: { include_frontmatter: true }, ...(headers ? { headers } : {}) }
       );
-      setSkillMdContent(response.data.content);
+      setSkillMd(toSkillMdDocument(response.data));
       setResourceManifest(response.data.resource_manifest ?? null);
     } catch (error: any) {
       console.error('Failed to fetch SKILL.md content:', error);
       const detail = error.response?.data?.detail;
       const readOnlyAdminNote = readOnlyAdminDenial(error);
       if (readOnlyAdminNote) {
-        setSkillMdContent(`> **SKILL.md not shown**\n>\n> ${readOnlyAdminNote}`);
+        setSkillMd(toSkillMdDocument({ content: `> **SKILL.md not shown**\n>\n> ${readOnlyAdminNote}` }));
       } else if (error.response?.status === 409 && detail) {
-        setSkillMdContent(`> **Content Drift Detected**\n>\n> ${detail}\n>\n> Re-register this skill to update the integrity baseline and re-enable it.`);
+        const hold = contentHoldFromDetail(String(detail));
+        setContentHold(hold);
+        setSkillMd(toSkillMdDocument({ content: contentHoldMessage(hold, String(detail), Boolean(canModify)) }));
       } else if (onShowToast) {
         onShowToast(detail || 'Failed to load SKILL.md content', 'error');
       }
     } finally {
       setLoadingDetails(false);
     }
-  }, [skillApiPath, authToken, onShowToast]);
+  }, [skillApiPath, authToken, onShowToast, canModify]);
+
+  // Accept the content now at the skill's source (issue #2200). The registry
+  // fetches every file again, records them as the new baseline and withholds
+  // them until a security scan of those exact bytes passes.
+  const handleAcceptNewContent = useCallback(async () => {
+    if (acceptingContent) return;
+    setAcceptingContent(true);
+    try {
+      const headers = authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
+      await axios.put(
+        `/api/skills${skillApiPath}`,
+        {
+          name: skill.name,
+          description: skill.description,
+          skill_md_url: skill.skill_md_url,
+          accept_new_content: true,
+        },
+        headers ? { headers } : undefined
+      );
+      onSkillUpdate?.(skill.path, {
+        tags: (skill.tags || []).filter((tag) => tag !== 'content-drifted'),
+      });
+      setContentHold('scan_pending');
+      setSkillMd(toSkillMdDocument({
+        content: contentHoldMessage(
+          'scan_pending',
+          'New content accepted. The registry is scanning every file of the skill.',
+          true
+        ),
+      }));
+      onShowToast?.('New content accepted; it is served once its security scan passes', 'success');
+      onRefreshSuccess?.();
+    } catch (error: any) {
+      const detail = error.response?.data?.detail;
+      onShowToast?.(
+        typeof detail === 'string' ? detail : 'Could not accept the new content',
+        'error'
+      );
+    } finally {
+      setAcceptingContent(false);
+    }
+  }, [
+    acceptingContent,
+    authToken,
+    skillApiPath,
+    skill.name,
+    skill.description,
+    skill.skill_md_url,
+    skill.path,
+    skill.tags,
+    onSkillUpdate,
+    onShowToast,
+    onRefreshSuccess,
+  ]);
+
+  // Release content that failed its scan, after an admin reviewed the findings
+  // (issue #2200). The registry records who released it and why.
+  const handleReleaseAfterReview = useCallback(async () => {
+    if (releasingContent) return;
+    const reason = window.prompt(
+      'Why do the scan findings not block this content? This is recorded in the audit log (10 to 500 characters).'
+    );
+    if (reason === null) return;
+    if (reason.trim().length < 10) {
+      onShowToast?.('Give a reason of at least 10 characters', 'error');
+      return;
+    }
+    setReleasingContent(true);
+    try {
+      const headers = authToken ? { Authorization: `Bearer ${authToken}` } : undefined;
+      await axios.post(
+        `/api/skills${skillApiPath}/release-reviewed`,
+        { reason: reason.trim() },
+        headers ? { headers } : undefined
+      );
+      onSkillUpdate?.(skill.path, {
+        is_enabled: true,
+        tags: (skill.tags || []).filter((tag) => tag !== 'security-pending'),
+      });
+      onShowToast?.('Content released after review', 'success');
+      onRefreshSuccess?.();
+      handleViewDetails();
+    } catch (error: any) {
+      const detail = error.response?.data?.detail;
+      onShowToast?.(
+        typeof detail === 'string' ? detail : 'Could not release the content',
+        'error'
+      );
+    } finally {
+      setReleasingContent(false);
+    }
+  }, [
+    releasingContent,
+    authToken,
+    skillApiPath,
+    skill.path,
+    skill.tags,
+    onSkillUpdate,
+    onShowToast,
+    onRefreshSuccess,
+    handleViewDetails,
+  ]);
 
   const handleCheckTools = useCallback(async () => {
     if (loadingToolCheck) return;
@@ -648,8 +771,8 @@ const SkillCard: React.FC<SkillCardProps> = React.memo(({
                     <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
                       {skill.is_enabled ? 'Enabled' : 'Disabled'}
                     </span>
-                    {!skill.is_enabled && skill.tags?.includes('content-drifted') && (
-                      <span className="text-xs text-danger-600 dark:text-danger-400 font-medium" title="Skill content changed since registration. Re-register to update the baseline.">
+                    {skill.tags?.includes('content-drifted') && (
+                      <span className="text-xs text-danger-600 dark:text-danger-400 font-medium" title="The skill's content changed at the source since it was approved, so it is not served. Open the skill and accept the new content.">
                         — content drifted
                       </span>
                     )}
@@ -740,9 +863,12 @@ const SkillCard: React.FC<SkillCardProps> = React.memo(({
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
           <div className="bg-surface-overlay border border-line shadow-xl rounded-lg p-6 w-full max-w-4xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-semibold text-fg">
-                {skill.name}
-              </h3>
+              <div className="flex items-center gap-2 flex-wrap min-w-0">
+                <h3 className="text-lg font-semibold text-fg">
+                  {skill.name}
+                </h3>
+                <SkillMcpStatusBadge skillApiPath={skillApiPath} authToken={authToken} />
+              </div>
               <button
                 onClick={() => setShowDetails(false)}
                 className="btn-icon"
@@ -833,51 +959,55 @@ const SkillCard: React.FC<SkillCardProps> = React.memo(({
               <div className="flex items-center justify-center py-12">
                 <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-skill-600"></div>
               </div>
-            ) : skillMdContent ? (
-              (() => {
-                const { frontmatter, body } = parseYamlFrontmatter(skillMdContent);
-                return (
-                  <>
-                    {/* YAML Frontmatter Table */}
-                    {frontmatter && (
-                      <div className="mb-6 rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden">
-                        <table className="w-full text-sm">
-                          <tbody>
-                            {Object.entries(frontmatter).map(([key, value]) => (
-                              <tr key={key} className="border-b border-gray-200 dark:border-gray-700 last:border-b-0">
-                                <td className="px-4 py-2 bg-gray-50 dark:bg-gray-900/50 font-medium text-gray-700 dark:text-gray-300 w-1/4">
-                                  {key}
-                                </td>
-                                <td className="px-4 py-2 text-gray-900 dark:text-white">
-                                  {value}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
+            ) : skillMd && skillMdContent ? (
+              <SkillMdView skillMd={skillMd}>
+                {contentHold && (
+                  <div className="mt-4 flex flex-wrap items-center gap-3">
+                    {canModify && contentHold !== 'scan_pending' && (
+                      <button
+                        type="button"
+                        onClick={handleAcceptNewContent}
+                        disabled={acceptingContent}
+                        className="px-4 py-2 text-sm font-medium rounded-lg bg-skill-600 text-white hover:bg-skill-700 disabled:opacity-50 transition-colors"
+                      >
+                        {acceptingContent ? 'Accepting...' : 'Accept new content'}
+                      </button>
                     )}
-                    {/* Resources section (self-gated: hidden for federated skills,
-                        empty manifests, and skills without manifests).
+                    {isAdmin && contentHold === 'scan_failed' && (
+                      <button
+                        type="button"
+                        onClick={handleReleaseAfterReview}
+                        disabled={releasingContent}
+                        className="px-4 py-2 text-sm font-medium rounded-lg border border-danger-400 text-danger-700 dark:text-danger-300 hover:bg-danger-50 dark:hover:bg-danger-900/30 disabled:opacity-50 transition-colors"
+                        title="Serve this exact content although its scan failed. Review the scan findings first."
+                      >
+                        {releasingContent ? 'Releasing...' : 'Release after review'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleViewDetails}
+                      className="px-4 py-2 text-sm font-medium rounded-lg border border-skill-300 dark:border-skill-600 text-gray-700 dark:text-gray-300 hover:bg-skill-50 dark:hover:bg-skill-900/30 transition-colors"
+                    >
+                      Check again
+                    </button>
+                  </div>
+                )}
+                {/* Resources section (self-gated: hidden for federated skills,
+                    empty manifests, and skills without manifests).
 
-                        The manifest is sourced from the /content fetch above
-                        because the listing schema (SkillInfo) intentionally
-                        omits resource_manifest to keep the listing payload
-                        small; only the full SkillCard exposes it. */}
-                    <SkillResources
-                      skill={skill}
-                      skillApiPath={skillApiPath}
-                      authToken={authToken}
-                      skillMdContent={skillMdContent}
-                      resourceManifest={resourceManifest}
-                    />
-                    {/* Markdown Body */}
-                    <div className="prose prose-sm dark:prose-invert max-w-none prose-headings:text-skill-800 dark:prose-headings:text-skill-200 prose-a:text-skill-600 dark:prose-a:text-skill-400 prose-code:bg-gray-100 dark:prose-code:bg-gray-900 prose-code:px-1 prose-code:py-0.5 prose-code:rounded prose-pre:bg-gray-100 dark:prose-pre:bg-gray-900">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: safeMarkdownAnchor }}>{body}</ReactMarkdown>
-                    </div>
-                  </>
-                );
-              })()
+                    The manifest is sourced from the /content fetch above
+                    because the listing schema (SkillInfo) intentionally
+                    omits resource_manifest to keep the listing payload
+                    small; only the full SkillCard exposes it. */}
+                <SkillResources
+                  skill={skill}
+                  skillApiPath={skillApiPath}
+                  authToken={authToken}
+                  skillMdContent={skillMdContent}
+                  resourceManifest={resourceManifest}
+                />
+              </SkillMdView>
             ) : (
               <div className="text-center py-12 text-fg-muted">
                 <p>Could not load SKILL.md content.</p>

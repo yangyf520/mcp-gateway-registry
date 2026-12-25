@@ -61,7 +61,7 @@ variable "create_vpc_endpoints" {
 variable "ingress_cidr_blocks" {
   description = "List of CIDR blocks allowed to access the ALB (main ALB + auth server + registry)"
   type        = list(string)
-  default     = ["0.0.0.0/0"]
+  default     = ["203.0.113.10/32"]
 }
 
 variable "keycloak_admin_cidr_blocks" {
@@ -217,19 +217,19 @@ variable "keycloak_log_level" {
 variable "registry_image_uri" {
   description = "Container image URI for registry service (defaults to pre-built image from public ECR)"
   type        = string
-  default     = "public.ecr.aws/p3v1o3c6/registry:1.39.0"
+  default     = "public.ecr.aws/p3v1o3c6/registry:1.41.0"
 }
 
 variable "auth_server_image_uri" {
   description = "Container image URI for auth server service (defaults to pre-built image from public ECR)"
   type        = string
-  default     = "public.ecr.aws/p3v1o3c6/auth-server:1.39.0"
+  default     = "public.ecr.aws/p3v1o3c6/auth-server:1.41.0"
 }
 
 variable "mcpgw_image_uri" {
   description = "Container image URI for mcpgw service (defaults to pre-built image from public ECR)"
   type        = string
-  default     = "public.ecr.aws/p3v1o3c6/mcpgw:1.39.0"
+  default     = "public.ecr.aws/p3v1o3c6/mcpgw:1.41.0"
 }
 
 variable "keycloak_image_uri" {
@@ -820,6 +820,16 @@ variable "search_log_query_text" {
 }
 
 # =============================================================================
+# MCP SKILLS EXTENSION (mcpgw)
+# =============================================================================
+
+variable "mcpgw_skills_extension_enabled" {
+  description = "Serve the MCP Skills extension (SEP-2640) from the AI Registry tools server (mcpgw): skills/list, skills/get, and skill:// resources. Run scripts/backfill-skills-mcp-methods.py and scripts/backfill-skill-mcp-baselines.py before turning it on, and leave it off with REGISTRY_MODE=MCP_SERVERS_ONLY. See docs/skills-over-mcp.md."
+  type        = bool
+  default     = false
+}
+
+# =============================================================================
 # SECURITY SCANNING CONFIGURATION
 # =============================================================================
 
@@ -1401,6 +1411,28 @@ variable "allow_caller_supplied_asset_id" {
 }
 
 # =============================================================================
+# SKILL.MD FRONTMATTER VALIDATION
+# =============================================================================
+
+variable "search_exact_term_first_enabled" {
+  description = "List search results whose name, path, tags or metadata contain a hyphenated or dotted query term (for example ABCASD-S1) as a whole word before other results. Set false to restore the previous ranking exactly. Default: true."
+  type        = bool
+  default     = true
+}
+
+variable "skill_frontmatter_validation_enabled" {
+  description = "Reject a skill registration (or a URL-changing update) with 400 when the SKILL.md frontmatter name differs from its folder or the registry name, the description is empty, or the MCP Skills extension could not list it. OFF by default. Default: false."
+  type        = bool
+  default     = false
+}
+
+variable "skill_update_refetch_enabled" {
+  description = "Allow a skill update with accept_new_content=true to fetch the skill's files again at an unchanged URL, record them as the new baseline and clear drift; the content is withheld until a scan of those bytes passes. false makes such a request fail with 400. Default: true."
+  type        = bool
+  default     = true
+}
+
+# =============================================================================
 # REGISTRATION GATE / ADMISSION CONTROL (Issue #809)
 # =============================================================================
 
@@ -1751,6 +1783,12 @@ variable "mcp_proxy_max_body_bytes" {
     condition     = var.mcp_proxy_max_body_bytes >= 1024
     error_message = "mcp_proxy_max_body_bytes must be at least 1024"
   }
+}
+
+variable "propagate_trace_context_to_backends" {
+  description = "Send the gateway's W3C trace context on requests the auth server proxies to a backend (MCP servers, and skills, agents and custom entities on the generic proxy), so a backend that exports spans appears under the gateway's trace. Off by default: a trace id tells a third-party backend that the call exists in your tracing system. Calls the registry makes by itself (health checks, tool discovery, fetches) never send trace context. No effect without a tracer provider. Default false."
+  type        = bool
+  default     = false
 }
 
 variable "mcp_proxy_timeout" {
@@ -2246,6 +2284,23 @@ variable "mcp_advertised_scopes" {
   default     = "profile email offline_access"
 }
 
+variable "per_server_prm_all_providers" {
+  description = <<-EOT
+    Serve a per-server RFC 9728 protected-resource metadata document for every
+    enabled server on every auth provider, and point the 401 `resource_metadata`
+    of every server at it. Default false keeps the historical gating
+    (obo_exchange servers on any provider, every server on Entra). Clients then
+    send resource=<server URL> to the IdP. Both the registry and auth-server
+    tasks get the setting, and the auth server then also accepts a token whose
+    audience is that server's URL, so sign-in works whether the IdP honors
+    `resource` or ignores it. An IdP that rejects a `resource` value it does not
+    know fails the sign-in, so test with yours first.
+    Passed through to the mcp_gateway module.
+  EOT
+  type        = bool
+  default     = false
+}
+
 variable "ide_oauth_client_id" {
   description = <<-EOT
     Pre-registered PUBLIC OAuth client_id that IDEs (Cursor, Claude Code, Codex)
@@ -2409,10 +2464,10 @@ variable "mcpgw_extra_env" {
   validation {
     condition = alltrue([
       for entry in var.mcpgw_extra_env : (
-        !contains(["SEARCH_LOG_QUERY_TEXT", "SSRF_ALLOWED_CIDRS"], upper(trimspace(entry.name)))
+        !contains(["SEARCH_LOG_QUERY_TEXT", "SSRF_ALLOWED_CIDRS", "MCPGW_SKILLS_EXTENSION_ENABLED"], upper(trimspace(entry.name)))
       )
     ])
-    error_message = "mcpgw_extra_env must not override Terraform-managed variables (SEARCH_LOG_QUERY_TEXT, SSRF_ALLOWED_CIDRS; use the search_log_query_text / ssrf_allowed_cidrs variables instead)."
+    error_message = "mcpgw_extra_env must not override Terraform-managed variables (SEARCH_LOG_QUERY_TEXT, SSRF_ALLOWED_CIDRS, MCPGW_SKILLS_EXTENSION_ENABLED; use the search_log_query_text / ssrf_allowed_cidrs / mcpgw_skills_extension_enabled variables instead)."
   }
 }
 

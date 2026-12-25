@@ -11,28 +11,28 @@ Authentication:
 
 Usage Examples:
     # Using token from api/.token file (simple cat):
-    python agents/agent.py \
+    uv run --project agents python agents/agent.py \
         --mcp-registry-url https://mcpgateway.ddns.net/mcpgw/mcp \
         --jwt-token "$(cat api/.token)" \
         --provider bedrock \
         --prompt "What time is it in New York?"
 
     # Using token from .oauth-tokens/ingress.json (requires jq):
-    python agents/agent.py \
+    uv run --project agents python agents/agent.py \
         --mcp-registry-url https://mcpgateway.ddns.net/mcpgw/mcp \
         --jwt-token "$(jq -r '.access_token' .oauth-tokens/ingress.json)" \
         --provider bedrock \
         --prompt "What time is it in New York?"
 
     # Interactive mode for multi-turn conversations:
-    python agents/agent.py \
+    uv run --project agents python agents/agent.py \
         --mcp-registry-url https://mcpgateway.ddns.net/mcpgw/mcp \
         --jwt-token "$(cat api/.token)" \
         --provider bedrock \
         --interactive
 
     # With verbose logging for debugging:
-    python agents/agent.py \
+    uv run --project agents python agents/agent.py \
         --mcp-registry-url https://mcpgateway.ddns.net/mcpgw/mcp \
         --jwt-token "$(cat api/.token)" \
         --provider bedrock \
@@ -49,11 +49,9 @@ Environment Variables:
 """
 
 import argparse
-import ast
 import asyncio
 import json
 import logging
-import operator as _operator
 import os
 import re
 import ssl
@@ -86,6 +84,7 @@ from registry_client import (
     RegistryClient,
     _format_tool_result,
 )
+from safe_eval import safe_eval_arithmetic
 
 # Configure logging with basicConfig
 logging.basicConfig(
@@ -100,6 +99,10 @@ logger = logging.getLogger(__name__)
 # The MCP SDK's own HTTP client defaults (mcp.shared._httpx_utils).
 SDK_DEFAULT_TIMEOUT_SECONDS: float = 30.0
 SDK_DEFAULT_SSE_READ_TIMEOUT_SECONDS: float = 300.0
+
+# Default model per provider, used when --model is not given.
+DEFAULT_BEDROCK_MODEL: str = "us.anthropic.claude-opus-5-5"
+DEFAULT_ANTHROPIC_MODEL: str = "claude-opus-5-5"
 
 # Global registry client instance (initialized in main)
 registry_client: RegistryClient | None = None
@@ -381,13 +384,13 @@ def parse_arguments() -> argparse.Namespace:
         epilog="""
 Examples:
     # Using token from api/.token file:
-    python agents/agent.py --jwt-token "$(cat api/.token)" --prompt "What time is it?"
+    uv run --project agents python agents/agent.py --jwt-token "$(cat api/.token)" --prompt "What time is it?"
 
     # Using token from .oauth-tokens/ingress.json:
-    python agents/agent.py --jwt-token "$(jq -r '.access_token' .oauth-tokens/ingress.json)" --prompt "What time is it?"
+    uv run --project agents python agents/agent.py --jwt-token "$(jq -r '.access_token' .oauth-tokens/ingress.json)" --prompt "What time is it?"
 
     # Interactive mode:
-    python agents/agent.py --jwt-token "$(cat api/.token)" --interactive
+    uv run --project agents python agents/agent.py --jwt-token "$(cat api/.token)" --interactive
 """,
     )
 
@@ -418,8 +421,11 @@ Examples:
     parser.add_argument(
         "--model",
         type=str,
-        default="us.anthropic.claude-3-7-sonnet-20250219-v1:0",
-        help="Model ID to use",
+        default=None,
+        help=(
+            f"Model ID to use (default: {DEFAULT_BEDROCK_MODEL} for bedrock, "
+            f"{DEFAULT_ANTHROPIC_MODEL} for anthropic)"
+        ),
     )
 
     # Prompt arguments
@@ -453,70 +459,6 @@ Examples:
         enable_verbose_logging()
 
     return args
-
-
-_SAFE_OPERATORS: dict = {
-    ast.Add: _operator.add,
-    ast.Sub: _operator.sub,
-    ast.Mult: _operator.mul,
-    ast.Div: _operator.truediv,
-    ast.Pow: _operator.pow,
-    ast.FloorDiv: _operator.floordiv,
-    ast.Mod: _operator.mod,
-}
-
-_SAFE_UNARY_OPERATORS: dict = {
-    ast.UAdd: _operator.pos,
-    ast.USub: _operator.neg,
-}
-
-
-def _safe_eval_arithmetic(expression: str) -> int | float:
-    """Safely evaluate an arithmetic expression using AST node whitelisting.
-
-    Only numeric literals and basic arithmetic operators are permitted.
-    Function calls, attribute access, names, and all other non-arithmetic
-    constructs raise ValueError immediately.
-
-    Args:
-        expression: A pre-validated arithmetic expression string.
-
-    Returns:
-        The numeric result of the expression.
-
-    Raises:
-        ValueError: If the expression contains unsupported operations.
-        ZeroDivisionError: If the expression divides by zero.
-    """
-
-    def _eval_node(node: ast.AST) -> int | float:
-        if isinstance(node, ast.Expression):
-            return _eval_node(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, int | float):
-            return node.value
-        if isinstance(node, ast.BinOp):
-            op_func = _SAFE_OPERATORS.get(type(node.op))
-            if op_func is None:
-                raise ValueError(f"Unsupported operator: {type(node.op).__name__}")
-
-            # Special handling for exponentiation to prevent DoS
-            if isinstance(node.op, ast.Pow):
-                left_val = _eval_node(node.left)
-                right_val = _eval_node(node.right)
-                if abs(right_val) > 100:
-                    raise ValueError("Exponent too large (max 100)")
-                return op_func(left_val, right_val)
-
-            return op_func(_eval_node(node.left), _eval_node(node.right))
-        if isinstance(node, ast.UnaryOp):
-            op_func = _SAFE_UNARY_OPERATORS.get(type(node.op))
-            if op_func is None:
-                raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
-            return op_func(_eval_node(node.operand))
-        raise ValueError(f"Unsupported expression type: {type(node).__name__}")
-
-    tree = ast.parse(expression, mode="eval")
-    return _eval_node(tree)
 
 
 @tool
@@ -555,7 +497,7 @@ def calculator(expression: str) -> str:
         expression = expression.replace("^", "**")
 
         # Safely evaluate using AST node whitelisting (no arbitrary code execution)
-        result = _safe_eval_arithmetic(expression)
+        result = safe_eval_arithmetic(expression)
         return str(result)
     except Exception as e:
         return f"Error evaluating expression: {str(e)}"
@@ -907,6 +849,30 @@ def load_system_prompt():
         """
 
 
+def _message_text(
+    content: Any,
+) -> str:
+    """Return only the text of a model message.
+
+    Newer Claude models return a list of content blocks (thinking blocks plus
+    text blocks) instead of a plain string. Thinking blocks carry a signature
+    that is only valid in the exact conversation that produced them, so only
+    the text is printed and kept in the conversation history.
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content)
+
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            parts.append(block.get("text", ""))
+    return "\n".join(parts)
+
+
 def print_agent_response(
     response_dict: dict[str, Any],
     verbose: bool = False,
@@ -932,9 +898,9 @@ def print_agent_response(
         message_type = type(message).__name__
 
         if "AIMessage" in message_type:
-            content = getattr(message, "content", None)
-            if content:
-                print("\n" + str(content), flush=True)
+            text = _message_text(getattr(message, "content", None))
+            if text:
+                print("\n" + text, flush=True)
             break
 
 
@@ -1007,7 +973,7 @@ class InteractiveAgent:
         if response and "messages" in response:
             for message in reversed(response["messages"]):
                 if "AIMessage" in type(message).__name__:
-                    ai_content = getattr(message, "content", str(message))
+                    ai_content = _message_text(getattr(message, "content", str(message)))
                     self.conversation_history.append({"role": "assistant", "content": ai_content})
                     break
 
@@ -1092,6 +1058,7 @@ async def main():
     # Show startup info
     print_step(f"Registry: {args.mcp_registry_url}")
     print_step(f"Provider: {args.provider}")
+    args.model = _resolve_model_id(args.provider, args.model)
     print_step(f"Model: {args.model}")
 
     # Initialize model
@@ -1150,6 +1117,18 @@ async def main():
         traceback.print_exc()
 
 
+def _resolve_model_id(
+    provider: str,
+    model_id: str | None,
+) -> str:
+    """Return the model ID to use, falling back to the provider's default."""
+    if model_id:
+        return model_id
+    if provider == "anthropic":
+        return DEFAULT_ANTHROPIC_MODEL
+    return DEFAULT_BEDROCK_MODEL
+
+
 def _create_model(
     provider: str,
     model_id: str,
@@ -1164,7 +1143,6 @@ def _create_model(
         return ChatAnthropic(
             model=model_id,
             api_key=api_key,
-            temperature=0,
             max_tokens=8192,
         )
 
@@ -1173,7 +1151,6 @@ def _create_model(
     return ChatBedrock(
         model_id=model_id,
         region_name=aws_region,
-        temperature=0,
         max_tokens=8192,
     )
 

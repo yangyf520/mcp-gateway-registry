@@ -197,6 +197,10 @@ services:
       - MCP_HTTPS_REQUIRED=${MCP_HTTPS_REQUIRED:-true}
       - MCP_RESOURCE_DOCUMENTATION_URL=${MCP_RESOURCE_DOCUMENTATION_URL:-}
       - MCP_ADVERTISED_SCOPES=${MCP_ADVERTISED_SCOPES:-}
+      # Serve a per-server RFC 9728 PRM for every enabled server on every
+      # provider (default off). The auth-server reads the same setting, so both
+      # services get it; see docs/oauth-discovery-endpoints.md.
+      - PER_SERVER_PRM_ALL_PROVIDERS=${PER_SERVER_PRM_ALL_PROVIDERS:-false}
       # A2A reverse-proxy gateway (opt-in; default off). When true, each enabled
       # A2A agent gets nginx location blocks proxying its card + JSON-RPC through
       # the gateway for centralized auth/metrics.
@@ -517,6 +521,9 @@ services:
       - BATCH_MAX_REQUEST_BYTES=${BATCH_MAX_REQUEST_BYTES:-4194304}
       # Caller-supplied asset id (Issue #1276)
       - ALLOW_CALLER_SUPPLIED_ASSET_ID=${ALLOW_CALLER_SUPPLIED_ASSET_ID:-false}
+      - SKILL_FRONTMATTER_VALIDATION_ENABLED=${SKILL_FRONTMATTER_VALIDATION_ENABLED:-false}
+      - SKILL_UPDATE_REFETCH_ENABLED=${SKILL_UPDATE_REFETCH_ENABLED:-true}
+      - SEARCH_EXACT_TERM_FIRST_ENABLED=${SEARCH_EXACT_TERM_FIRST_ENABLED:-true}
       # Registration duplicate-check advisory (Issue #1696)
       - DEDUP_REGISTRATION_HINT_ENABLED=${DEDUP_REGISTRATION_HINT_ENABLED:-true}
       # Unset by default: the registry picks the threshold calibrated for the
@@ -734,6 +741,10 @@ services:
       # the registry (added below).
       - EGRESS_AUTH_ENABLED=${EGRESS_AUTH_ENABLED:-false}
       - EGRESS_REGISTRY_INTERNAL_URL=${EGRESS_REGISTRY_INTERNAL_URL:-http://registry:8091}
+      # With PER_SERVER_PRM_ALL_PROVIDERS on, accept a token audienced to the
+      # per-server resource the registry advertises (path-bound). Keep it equal
+      # to the registry's value.
+      - PER_SERVER_PRM_ALL_PROVIDERS=${PER_SERVER_PRM_ALL_PROVIDERS:-false}
       # OBO (same-IdP) token exchange against a self-hosted IdP: allowlist its
       # private-resolving token endpoint. Must match the registry's value.
       - EGRESS_OAUTH_TRUSTED_IDP_HOSTS=${EGRESS_OAUTH_TRUSTED_IDP_HOSTS:-}
@@ -955,6 +966,7 @@ services:
       - MCP_TOOLS_LIST_FILTER_ENABLED=${MCP_TOOLS_LIST_FILTER_ENABLED:-true}
       - MCP_PROXY_MAX_BODY_BYTES=${MCP_PROXY_MAX_BODY_BYTES:-2097152}
       - MCP_PROXY_TIMEOUT=${MCP_PROXY_TIMEOUT:-30}
+      - PROPAGATE_TRACE_CONTEXT_TO_BACKENDS=${PROPAGATE_TRACE_CONTEXT_TO_BACKENDS:-false}
       - TOOL_FILTER_AUDIT_LOG_LEVEL=${TOOL_FILTER_AUDIT_LOG_LEVEL:-INFO}
       - INTERNAL_TOKEN_TTL_SECONDS=${INTERNAL_TOKEN_TTL_SECONDS:-30}
       - INTERNAL_TOKEN_LEEWAY_SECONDS=${INTERNAL_TOKEN_LEEWAY_SECONDS:-5}
@@ -1036,6 +1048,9 @@ services:
       - OTEL_SERVICE_NAME=mcp-mcpgw
       # Debug only: log the raw user search query. Off by default (queries can carry PII).
       - SEARCH_LOG_QUERY_TEXT=${SEARCH_LOG_QUERY_TEXT:-false}
+      # Serve the MCP Skills extension (skills/list, skills/get, skill://). Off by
+      # default. See docs/skills-over-mcp.md before turning it on.
+      - MCPGW_SKILLS_EXTENSION_ENABLED=${MCPGW_SKILLS_EXTENSION_ENABLED:-false}
       # Egress httpx client connection pooling (mcpgw registry API + Keycloak
       # M2M hops). Keep keepalive_expiry below the shortest upstream/LB idle
       # timeout. Set identically to the registry/auth-server values.
